@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tcp-game"
+version = "0.1.0"
+description = "Turn-based simplified TCP protocol game with PySide6 desktop UI"
+readme = "README.md"
+requires-python = ">=3.10,<3.15"
+dependencies = [
+    "PySide6-Essentials>=6.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+tcp-game = "tcp_game.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["tcp_game*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
