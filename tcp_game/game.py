@@ -70,6 +70,8 @@ class GameEngine:
         # Visible turn / zero-window tracking so hidden impossible packets are never leaked.
         self._visual_last_sender: Side | None = None
         self._visual_zero_window_advertiser: Side | None = None
+        self.window_update_sender: Side | None = None
+        self._can_declare_error = False
         self._has_started: bool = False
         self._next_entry_id: int = 1
         self._next_packet_number: int = 1
@@ -82,6 +84,8 @@ class GameEngine:
         self.pending_error = None
         self._visual_last_sender = None
         self._visual_zero_window_advertiser = None
+        self.window_update_sender = None
+        self._can_declare_error = False
         self._has_started = False
         self._next_entry_id = 1
         self._next_packet_number = 1
@@ -98,8 +102,8 @@ class GameEngine:
         """Return the side expected to send next from the players' visible perspective."""
         if self.pending_error and self.pending_error.stage == "awaiting_offender_followup":
             return self.pending_error.offender
-        if self._visual_zero_window_advertiser is not None:
-            return self._visual_zero_window_advertiser
+        if self.window_update_sender is not None:
+            return self.window_update_sender
         if self._visual_last_sender is None:
             return "A"
         return other_side(self._visual_last_sender)
@@ -108,28 +112,32 @@ class GameEngine:
         """Return which side loses 1 point if the Rule 3 response timer expires now."""
         return self.current_turn()
 
+    def machine_should_wait_for_window(self, advertiser: Side) -> bool:
+        """An impossible window must be challenged before the advertiser can continue."""
+        return self.window_update_sender == advertiser and self.pending_error is None
+
     def can_send_packet(self, side: Side) -> bool:
         """Return True if side is allowed by the UI/turn rules to transmit a packet now."""
         if not self._has_started:
             return side == "A"
         if self.pending_error and self.pending_error.stage == "awaiting_offender_followup":
             return side == self.pending_error.offender
-        if self._visual_zero_window_advertiser is not None:
+        if self.window_update_sender is not None:
             # Advertiser must reopen rwnd > 0; peer may also attempt an illegal send
-            # (which the advertiser can catch with ERROR per the instructor's rule).
+            # (which the advertiser can catch with ERROR).
             return True
         return side == self.current_turn()
 
     def can_send_error(self, side: Side) -> bool:
         """Return True if side is allowed to declare ERROR now."""
-        if not self._has_started:
+        if not self._can_declare_error:
             return False
         if self.pending_error and self.pending_error.stage == "awaiting_offender_followup":
             return side == self.pending_error.offender
-        if self._visual_zero_window_advertiser is not None:
-            # Peer may catch an impossible rwnd=0 packet (or send a wrong ERROR).
+        if self.window_update_sender is not None:
+            # Peer may challenge the packet even when no data can be sent.
             # The advertiser just sent the last packet and cannot declare ERROR on itself.
-            return side != self._visual_zero_window_advertiser
+            return side != self.window_update_sender
         return side == self.current_turn()
 
     def submit_packet(self, sender: Side, packet: Packet) -> TurnOutcome:
@@ -143,6 +151,7 @@ class GameEngine:
             )
 
         self._has_started = True
+        self._can_declare_error = True
         entry = self._add_entry(
             kind="packet",
             sender=sender,
@@ -161,6 +170,7 @@ class GameEngine:
                     # or continue normally (Scenario 3).
                     pending.stage = "awaiting_offender_followup"
                     self._visual_last_sender = sender
+                    self.window_update_sender = None
                     self._visual_zero_window_advertiser = (
                         sender if packet.rwnd == 0 else None
                     )
@@ -180,11 +190,15 @@ class GameEngine:
             return self._resolve_scenario_3(pending, entry)
 
         # Case B: No pending error; silently validate packet against last valid protocol state.
+        # Derive the visible turn from the advertised values even for a trap.
+        self._visual_last_sender = sender
+        self._visual_zero_window_advertiser = sender if packet.rwnd == 0 else None
+        self.window_update_sender = (
+            sender if self.protocol.needs_window_update(sender, packet) else None
+        )
         validation = self.protocol.validate_packet(sender, packet)
         if validation.is_valid:
             self.protocol.apply_packet(sender, packet)
-            self._visual_last_sender = sender
-            self._visual_zero_window_advertiser = self.protocol.zero_window_advertiser
             return TurnOutcome(
                 accepted=True,
                 event_type="packet",
@@ -201,8 +215,6 @@ class GameEngine:
             reason=validation.reason,
             stage="awaiting_receiver_response",
         )
-        self._visual_last_sender = sender
-        self._visual_zero_window_advertiser = sender if packet.rwnd == 0 else None
         return TurnOutcome(
             accepted=True,
             event_type="packet",
@@ -221,7 +233,8 @@ class GameEngine:
                 scores=dict(self.scores),
             )
 
-        # No impossible packet was sent -> Wrong ERROR (-1 pt, void, game continues).
+        # One challenge per packet. After a void ERROR the next move must be data.
+        self._can_declare_error = False
         if self.pending_error is None:
             self.scores[sender] -= 1
             entry = self._add_entry(
@@ -390,6 +403,11 @@ class GameEngine:
     def _restore_visual_state_after_rollback(self) -> None:
         self._visual_last_sender = self.protocol.last_packet_sender
         self._visual_zero_window_advertiser = self.protocol.zero_window_advertiser
+        self._can_declare_error = False
+        self.window_update_sender = (
+            self._visual_last_sender
+            if self.protocol.expected_sender() == self._visual_last_sender else None
+        )
 
     def _add_entry(
         self,

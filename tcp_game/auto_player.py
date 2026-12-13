@@ -10,13 +10,12 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from tcp_game.game import GameEngine
-from tcp_game.protocol import MAX_RWND, MIN_LENGTH, Packet, Side, other_side
+from tcp_game.protocol import INITIAL_RWND, MIN_LENGTH, Packet, Side, other_side
 from tcp_game.transport import (
     Role,
     SocketTransport,
     make_bye_message,
     make_error_message,
-    make_hello_message,
     make_packet_message,
 )
 
@@ -65,7 +64,7 @@ class AutoPlayer:
         peer_side = other_side(self.side)
         pending = engine.pending_error
 
-        # 1. Machine NEVER misses a human's impossible packet (instructor's explicit rule).
+        # 1. The machine always challenges an impossible packet.
         if (
             pending is not None
             and pending.offender == peer_side
@@ -85,10 +84,10 @@ class AutoPlayer:
             )
 
         # 3. If human legitimately advertised rwnd = 0, machine MUST wait.
-        if engine.visible_zero_window_advertiser == peer_side:
+        if engine.window_update_sender == peer_side:
             return AutoAction(
                 kind="wait",
-                reason=f"Waiting for Player {peer_side} to reopen rwnd > 0.",
+                reason=f"Waiting for Player {peer_side} to update its receive window.",
             )
 
         # 4. Otherwise only act when it is the machine's turn.
@@ -126,54 +125,37 @@ class AutoPlayer:
         peer_side = other_side(self.side)
 
         # Choose seq according to Go-Back-N / Fast Retransmit.
-        if me.must_retransmit and me.retransmit_seq is not None:
-            seq = me.retransmit_seq
-        else:
-            seq = me.next_seq
+        seq = me.send_cursor
 
         avail_window = proto.available_window_for(self.side, seq=seq)
         if avail_window < MIN_LENGTH:
             return None
 
         # Choose length: replay original segment size during Go-Back-N when possible.
-        desired_len = self._desired_segment_length(me, seq)
+        desired_len = me.replay_length() or self.settings.default_chunk_size
         length = max(MIN_LENGTH, min(desired_len, avail_window))
 
         # Choose ack using strict Go-Back-N in-order acceptance (or pretend loss if enabled).
         ack = self._choose_ack(me)
 
-        # Choose rwnd obeying Rule 1 (0 <= min_rwnd <= rwnd <= 100, and > 0 if reopening rwnd=0).
-        min_rwnd = proto.min_valid_rwnd(self.side, ack)
-        rwnd = MAX_RWND
-        if rwnd < min_rwnd:
-            rwnd = min_rwnd
-
+        rwnd = max(INITIAL_RWND, proto.min_valid_rwnd(self.side, ack))
         candidate = Packet(seq=seq, ack=ack, rwnd=rwnd, length=length)
+        if length == avail_window and proto.needs_window_update(self.side, candidate):
+            # Do not simulate a loss that leaves neither endpoint able to send.
+            candidate = Packet(seq, self._choose_ack(me, allow_loss=False), rwnd, length)
         check = proto.validate_packet(self.side, candidate)
         if not check.is_valid:
             return None
         return candidate
 
-    def _desired_segment_length(self, me, seq: int) -> int:
-        # If retransmitting previously sent data, reuse the original segment boundary.
-        if seq < me.highest_seq_end:
-            for seg_seq, seg_len in me.unacked_segments:
-                if seg_seq == seq:
-                    return seg_len
-                if seg_seq < seq < seg_seq + seg_len:
-                    return (seg_seq + seg_len) - seq
-            # Fall back to remaining unacked span if boundaries were merged.
-            return min(self.settings.default_chunk_size, me.highest_seq_end - seq)
-        return self.settings.default_chunk_size
-
-    def _choose_ack(self, me) -> int:
+    def _choose_ack(self, me, *, allow_loss: bool = True) -> int:
         ack = me.last_ack_sent
         if not me.pending_incoming_segments:
             return ack
 
         # Optional loss-pretending behavior (switched OFF in demo).
         if (
-            self.settings.allow_pretend_loss
+            allow_loss and self.settings.allow_pretend_loss
             and self._valid_packets_sent >= 1
             and self.rng.random() < self.settings.pretend_loss_probability
         ):
@@ -193,8 +175,6 @@ class AutoPlayer:
         min_rwnd = proto.min_valid_rwnd(self.side, valid.ack)
 
         candidates = [
-            # Invalid rwnd (> 100)
-            Packet(valid.seq, valid.ack, MAX_RWND + 20, valid.length),
             # Invalid negative rwnd
             Packet(valid.seq, valid.ack, -10, valid.length),
             # Invalid length = 0
@@ -289,13 +269,11 @@ class HeadlessAutoPeer:
                 if kind == "connected":
                     if self.role == "server":
                         s = self.auto_player.settings
-                        self.transport.send(
-                            make_hello_message(
-                                mode="auto",
-                                timeout_seconds=self.engine.timeout_seconds,
-                                allow_impossible=s.allow_impossible_packets,
-                                allow_pretend_loss=s.allow_pretend_loss,
-                            )
+                        self.transport.send_hello(
+                            mode="auto",
+                            timeout_seconds=self.engine.timeout_seconds,
+                            allow_impossible=s.allow_impossible_packets,
+                            allow_pretend_loss=s.allow_pretend_loss,
                         )
                         self._maybe_act()
                 elif kind == "message":
@@ -305,6 +283,8 @@ class HeadlessAutoPeer:
             self.transport.close()
 
     def _handle_message(self, msg: dict[str, Any]) -> bool:
+        if not self.transport.accept_message(msg):
+            return True
         msg_type = msg.get("type")
         if msg_type == "bye":
             return False
@@ -337,6 +317,8 @@ class HeadlessAutoPeer:
             sender = msg["sender"]
             pkt = Packet.from_dict(msg)
             self.engine.submit_packet(sender, pkt)
+            if sender != self.side and self.engine.machine_should_wait_for_window(sender):
+                self.transport.confirm_wait()
             self._maybe_act()
             return True
 
@@ -357,7 +339,11 @@ class HeadlessAutoPeer:
     def _maybe_act(self) -> None:
         # Loop handles immediate follow-ups (e.g., Scenario 2 ERROR -> resend from valid state).
         for _ in range(3):
-            if self._stop_event.is_set() or not self.transport.is_connected:
+            if (
+                self._stop_event.is_set()
+                or not self.transport.is_connected
+                or self.transport.awaiting_echo
+            ):
                 return
             action = self.auto_player.decide(self.engine)
             if action.kind == "wait":
@@ -367,13 +353,19 @@ class HeadlessAutoPeer:
             if self._stop_event.is_set() or not self.transport.is_connected:
                 return
             if action.kind == "error":
+                message = make_error_message(self.side)
+                if self.transport.request_move(message):
+                    return
                 outcome = self.engine.submit_error(self.side)
                 if outcome.accepted:
-                    self.transport.send(make_error_message(self.side))
+                    self.transport.send(message)
             elif action.kind == "packet" and action.packet is not None:
+                message = make_packet_message(self.side, action.packet)
+                if self.transport.request_move(message):
+                    return
                 outcome = self.engine.submit_packet(self.side, action.packet)
                 if outcome.accepted:
-                    self.transport.send(make_packet_message(self.side, action.packet))
+                    self.transport.send(message)
             else:
                 return
 

@@ -9,8 +9,7 @@ Side = Literal["A", "B"]
 
 INITIAL_SEQ = 0
 INITIAL_ACK = 0
-INITIAL_RWND = 100
-MAX_RWND = 100
+INITIAL_RWND = 100  # The window can grow beyond this initial value.
 MIN_LENGTH = 1
 DUP_ACK_THRESHOLD = 3  # 3 duplicate ACKs = same ACK number received 4 times
 
@@ -74,6 +73,20 @@ class EndpointState:
     unacked_segments: list[tuple[int, int]] = field(default_factory=list)
     pending_incoming_segments: list[tuple[int, int]] = field(default_factory=list)
 
+    @property
+    def send_cursor(self) -> int:
+        """Next byte to send, including a fast retransmit that has not started yet."""
+        return self.snd_una if self.must_retransmit else self.next_seq
+
+    def replay_length(self) -> int | None:
+        """Bytes left in the original segment at the Go-Back-N cursor."""
+        seq = self.send_cursor
+        if seq < self.highest_seq_end:
+            for start, length in self.unacked_segments:
+                if start <= seq < start + length:
+                    return start + length - seq
+        return None
+
     def copy(self) -> EndpointState:
         return EndpointState(
             next_seq=self.next_seq,
@@ -117,27 +130,39 @@ class ProtocolState:
 
     def expected_sender(self) -> Side:
         """Return which side is expected to transmit next under TCP rules."""
-        if self.zero_window_advertiser is not None:
-            return self.zero_window_advertiser
         if self.last_packet_sender is None:
             return "A"
-        return other_side(self.last_packet_sender)
+        peer = other_side(self.last_packet_sender)
+        return peer if self.available_window_for(peer) else self.last_packet_sender
 
     def available_window_for(self, sender: Side, seq: int | None = None) -> int:
         """Compute how many bytes sender may transmit starting at seq."""
         peer = self.endpoints[other_side(sender)]
-        start_seq = self.endpoints[sender].next_seq if seq is None else seq
+        start_seq = self.endpoints[sender].send_cursor if seq is None else seq
         window_right_edge = peer.last_ack_sent + peer.last_rwnd_sent
         return max(0, window_right_edge - start_seq)
+
+    def needs_window_update(self, sender: Side, packet: Packet) -> bool:
+        """Will the peer need another ACK/window advertisement before it can send?"""
+        if packet.rwnd == 0:
+            return True
+        peer = self.endpoints[other_side(sender)]
+        if packet.rwnd < 0 or packet.ack < 0 or packet.ack + packet.rwnd > peer.send_cursor:
+            return False
+        # A third duplicate opens a retransmission turn even if no NEW data fits.
+        return not (
+            packet.ack == peer.snd_una
+            and peer.dup_ack_count == DUP_ACK_THRESHOLD - 1
+            and self.last_packet_sender != sender
+        )
 
     def min_valid_rwnd(self, sender: Side, ack: int) -> int:
         """Compute the lowest legal rwnd value for sender given its candidate ack."""
         me = self.endpoints[sender]
 
-        # First packet of the game or consecutive window-reopening packet:
-        # no new peer data has arrived since our last advertised rwnd.
+        # A consecutive window update can also acknowledge delayed data.
         if self.last_packet is None or self.last_packet_sender == sender:
-            return me.last_rwnd_sent
+            return max(0, me.last_rwnd_sent - max(0, ack - me.last_ack_sent))
 
         peer_pkt = self.last_packet
         delta_ack = max(0, ack - me.last_ack_sent)
@@ -172,7 +197,7 @@ class ProtocolState:
                 f"length must be at least {MIN_LENGTH} (got {packet.length}).",
             )
 
-        # 2. Zero-window flow-control rule (instructor's explicit rule):
+        # 2. Zero-window flow control.
         #    When peer advertised rwnd = 0, sender must wait for peer to reopen rwnd > 0.
         if self.zero_window_advertiser == peer_side:
             return ValidationResult(
@@ -220,6 +245,12 @@ class ProtocolState:
                 f"max length from seq={packet.seq} is {avail}).",
             )
 
+        replay = me.replay_length()
+        if replay is not None and packet.length > replay:
+            return ValidationResult(
+                False, f"Go-Back-N must replay one segment per turn, up to {replay} bytes here."
+            )
+
         # 5. Acknowledgment number rules (cumulative, monotonic, valid sent boundary).
         if packet.ack < 0:
             return ValidationResult(
@@ -237,6 +268,10 @@ class ProtocolState:
                 f"ack={packet.ack} acknowledges bytes Player {peer_side} has not sent "
                 f"(highest sent byte end is {peer.highest_seq_end}).",
             )
+        if packet.ack > peer.send_cursor:
+            return ValidationResult(
+                False, f"Go-Back-N has only retransmitted up to ACK {peer.send_cursor}."
+            )
         if packet.ack not in peer.valid_ack_boundaries:
             return ValidationResult(
                 False,
@@ -244,12 +279,9 @@ class ProtocolState:
                 f"Player {peer_side}.",
             )
 
-        # 6. Receiver window (rwnd) bounds and Rule 1 shrink limit.
-        if packet.rwnd < 0 or packet.rwnd > MAX_RWND:
-            return ValidationResult(
-                False,
-                f"rwnd must be between 0 and {MAX_RWND} (got {packet.rwnd}).",
-            )
+        # 6. Rule 1 allows window growth and limits how far it may shrink.
+        if packet.rwnd < 0:
+            return ValidationResult(False, f"rwnd cannot be negative (got {packet.rwnd}).")
 
         # If sender previously advertised rwnd=0 and is sending the reopening packet,
         # it must advertise rwnd > 0 to break the deadlock.
@@ -267,6 +299,16 @@ class ProtocolState:
                 f"next rwnd is {min_rwnd} (got {packet.rwnd}).",
             )
 
+        # Every turn must carry data. If the peer cannot reply, the advertiser
+        # must have room to carry its own follow-up without overrunning the peer.
+        if (
+            packet.seq + packet.length == window_right_edge
+            and self.needs_window_update(sender, packet)
+        ):
+            return ValidationResult(
+                False, "Leave at least one byte for the required window update."
+            )
+
         return ValidationResult(True)
 
     def apply_packet(self, sender: Side, packet: Packet) -> None:
@@ -275,7 +317,8 @@ class ProtocolState:
         peer_side = other_side(sender)
         peer = self.endpoints[peer_side]
 
-        was_zero_window_reopen = self.zero_window_advertiser == sender
+        had_previous_ack = me.highest_seq_end > 0
+        is_window_update = self.last_packet_sender == sender
 
         # Update sender's own send/receive state.
         if me.must_retransmit:
@@ -287,8 +330,8 @@ class ProtocolState:
         me.next_seq = seg_end
         if seg_end > me.highest_seq_end:
             me.highest_seq_end = seg_end
+            me.unacked_segments.append((packet.seq, packet.length))
         me.valid_ack_boundaries.add(seg_end)
-        self._record_segment(me, packet.seq, packet.length)
 
         me.last_ack_sent = packet.ack
         me.last_rwnd_sent = packet.rwnd
@@ -299,15 +342,6 @@ class ProtocolState:
         if packet.ack > peer.snd_una:
             peer.snd_una = packet.ack
             peer.dup_ack_count = 0
-            if peer.next_seq < peer.snd_una:
-                peer.next_seq = peer.snd_una
-            if (
-                peer.must_retransmit
-                and peer.retransmit_seq is not None
-                and peer.snd_una > peer.retransmit_seq
-            ):
-                peer.must_retransmit = False
-                peer.retransmit_seq = None
             peer.unacked_segments = [
                 (s, length)
                 for (s, length) in peer.unacked_segments
@@ -316,7 +350,8 @@ class ProtocolState:
         elif (
             packet.ack == peer.snd_una
             and peer.snd_una < peer.highest_seq_end
-            and not was_zero_window_reopen
+            and had_previous_ack
+            and not is_window_update
         ):
             peer.dup_ack_count += 1
             if peer.dup_ack_count == DUP_ACK_THRESHOLD:
@@ -326,21 +361,8 @@ class ProtocolState:
         # Update zero-window tracker.
         if packet.rwnd == 0:
             self.zero_window_advertiser = sender
-        elif was_zero_window_reopen and packet.rwnd > 0:
+        else:
             self.zero_window_advertiser = None
 
         self.last_packet_sender = sender
         self.last_packet = packet
-
-    @staticmethod
-    def _record_segment(endpoint: EndpointState, seq: int, length: int) -> None:
-        """Keep unacked segment boundaries up to date for Go-Back-N replay."""
-        # Avoid duplicating an already-recorded segment at the same starting seq.
-        updated = [
-            (s, ln)
-            for (s, ln) in endpoint.unacked_segments
-            if s + ln > endpoint.snd_una and s != seq
-        ]
-        updated.append((seq, length))
-        updated.sort(key=lambda item: item[0])
-        endpoint.unacked_segments = updated

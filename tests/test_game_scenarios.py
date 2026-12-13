@@ -1,4 +1,4 @@
-"""Tests covering all 6 graded demo cases in Two-Player and Auto modes."""
+"""Tests for scoring and packet handling in two-player and Auto modes."""
 
 from __future__ import annotations
 
@@ -25,6 +25,9 @@ def test_two_player_wrong_error_penalizes_sender_and_continues() -> None:
     assert engine.scores == {"A": 0, "B": -1}
     assert engine.current_turn() == "B"
     assert r_wrong.entry is not None and r_wrong.entry.cancelled
+    assert not engine.can_send_error("B")
+    assert not engine.submit_error("B").accepted
+    assert engine.scores == {"A": 0, "B": -1}
 
     # B sends a proper packet and the game continues normally.
     r_ok = engine.submit_packet("B", Packet(0, 10, 100, 15))

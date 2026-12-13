@@ -47,7 +47,7 @@ def parse_host_and_port(raw_host: str, default_port: int) -> tuple[str, int]:
     text = raw_host.strip()
     if ":" in text and text.count(":") == 1:
         host_part, port_part = text.rsplit(":", 1)
-        if port_part.isdigit():
+        if port_part.isascii() and port_part.isdecimal() and len(port_part) <= 5:
             port_num = int(port_part)
             if 1 <= port_num <= 65535:
                 return host_part.strip(), port_num
@@ -154,6 +154,57 @@ class SocketTransport:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._bound_port: int = port
+        # Accessed by the game event loop only, never by the socket reader.
+        self.round_id = 0
+        self.awaiting_echo = False
+        self.ordered = True
+
+    def send_hello(self, **settings: Any) -> None:
+        """A round number tells the client that this server orders moves."""
+        self.send({**make_hello_message(**settings), "round": self.round_id})
+
+    def request_move(self, message: dict[str, Any]) -> bool:
+        """Return True if the client must wait for the server to commit this move."""
+        if self.role != "client" or not self.ordered:
+            return False
+        if not self.awaiting_echo:
+            self.awaiting_echo = self.send({**message, "round": self.round_id})
+        return True
+
+    def reset_round(self) -> None:
+        """Start a new game without closing the socket."""
+        self.round_id += 1
+        self.send({**make_reset_message(), "round": self.round_id})
+
+    def confirm_wait(self) -> None:
+        """Release the human's next input once the machine has checked a full window."""
+        if self.ordered:
+            self.send({"type": "wait", "round": self.round_id})
+
+    def accept_message(self, message: dict[str, Any]) -> bool:
+        """Order client moves alongside local events on the server's game thread.
+
+        B only applies its move when the echo arrives. TCP then gives both
+        engines the same order, even when a timeout or window update crosses it.
+        A reset supersedes all outstanding requests from the previous round.
+        """
+        kind = message["type"]
+        if self.role == "client":
+            if kind == "hello":
+                self.ordered = "round" in message
+            if kind in ("hello", "reset"):
+                self.round_id = message.get("round", 0)
+                self.awaiting_echo = False
+            elif message.get("sender") == "B":
+                self.awaiting_echo = False
+        elif "round" in message:
+            if message["round"] != self.round_id:
+                return False
+            if kind == "reset":
+                self.reset_round()
+            elif kind in ("packet", "error"):
+                self.send(message)
+        return True
 
     @property
     def bound_port(self) -> int:
@@ -167,11 +218,19 @@ class SocketTransport:
         """Start listening (server) or connecting (client) on a background thread."""
         if self.role == "server":
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((self.host, self.port))
-            sock.listen(1)
-            sock.settimeout(0.5)
-            self._bound_port = int(sock.getsockname()[1])
+            try:
+                # Windows SO_REUSEADDR can let a second game take an active port.
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                else:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((self.host, self.port))
+                sock.listen(1)
+                sock.settimeout(0.5)
+                self._bound_port = int(sock.getsockname()[1])
+            except Exception:
+                sock.close()
+                raise
             self._listen_sock = sock
 
         self._thread = threading.Thread(
@@ -241,10 +300,12 @@ class SocketTransport:
                 self.on_disconnected("Peer disconnected.")
 
     def _accept_client(self) -> tuple[str, int] | None:
-        assert self._listen_sock is not None
+        listener = self._listen_sock
+        if listener is None:
+            return None
         while not self._stop_event.is_set():
             try:
-                conn, addr = self._listen_sock.accept()
+                conn, addr = listener.accept()
                 conn.settimeout(0.5)
                 with self._send_lock:
                     self._conn_sock = conn
@@ -275,8 +336,10 @@ class SocketTransport:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.15)
-            except OSError:
+            except (OSError, UnicodeError) as exc:
                 sock.close()
+                if isinstance(exc, UnicodeError):
+                    raise OSError("Invalid server hostname.") from exc
                 raise
         if last_exc is not None:
             raise last_exc

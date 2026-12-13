@@ -142,7 +142,7 @@ def test_real_socket_auto_mode_all_demo_cases_1_through_5() -> None:
         server.send(make_error_message("A"))
         _wait_until(lambda: peer.engine.scores == {"A": -2, "B": 0}, desc="wrong error sync")
 
-        bad = Packet(130, 192, 200, 10)  # impossible rwnd=200
+        bad = Packet(130, 192, -1, 10)  # a negative window is impossible
         srv_engine.submit_packet("A", bad)
         server.send(make_packet_message("A", bad))
         err_msg = _wait_for_message(inbox, "error")
@@ -399,8 +399,8 @@ def _assert_windows_in_sync(win_a, win_b) -> None:
         )
 
 
-def test_pyside6_two_windows_cases_1_2_3_worked_slide_16_exchange() -> None:
-    """Two connected PySide6 windows replay Slide 16 (Cases 1, 2, 3) verifying turn labels, scores, and timeline."""
+def test_pyside6_two_windows_stay_in_sync_during_retransmission() -> None:
+    """Check the turn labels, scores and timeline in both windows during Go-Back-N."""
     _, pump, win_a, win_b = _make_qt_pair()
     try:
         # Initial turn indicators & button states before Packet #1.
@@ -495,7 +495,7 @@ def test_pyside6_two_windows_cases_5_6_reset_export_and_disconnect(tmp_path: Pat
     """Two PySide6 windows test Scenario 1, Wrong ERROR, Scenarios 2 & 3, Reset, PNG export, and Disconnect cleanup."""
     _, pump, win_a, win_b = _make_qt_pair(timeout_seconds=30)
     try:
-        # Case 5 (Slide 11 Scenario 1): silent impossible rwnd=50, B clicks Send ERROR -> +1 B, rollback to A.
+        # Case 5 (Scenario 1): silent impossible rwnd=50, B clicks Send ERROR -> +1 B, rollback to A.
         _ui_send_packet(win_a, win_b, pump, Packet(0, 0, 100, 10))
         _ui_send_packet(win_b, win_a, pump, Packet(0, 10, 100, 20))
         _ui_send_packet(win_a, win_b, pump, Packet(10, 20, 50, 10))  # impossible!
@@ -778,8 +778,8 @@ def test_pyside6_setup_dialog_play_on_this_computer_opens_and_connects_both_wind
         pump()
 
 
-def test_pyside6_setup_dialog_host_game_and_join_game_flow() -> None:
-    """GUI flow: Host Game binds 0.0.0.0 & shows shareable address; Join Game connects using host:port."""
+def test_pyside6_setup_dialog_host_game_and_join_game_flow(monkeypatch) -> None:
+    """Choose all interfaces, share the LAN address and join via localhost."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
     from tcp_game.ui import SessionConfig, SetupDialog, create_session_windows
@@ -790,6 +790,7 @@ def test_pyside6_setup_dialog_host_game_and_join_game_flow() -> None:
     port = _find_free_port()
 
     # 1. Host Game via SetupDialog
+    monkeypatch.setattr("tcp_game.ui.local_ipv4_addresses", lambda: ["127.0.0.1", "192.168.1.42"])
     host_dlg = SetupDialog(SessionConfig(mode="two_player", port=port), lan_ip="192.168.1.42")
     host_dlg.host_game_radio.setChecked(True)
     pump()
@@ -797,6 +798,8 @@ def test_pyside6_setup_dialog_host_game_and_join_game_flow() -> None:
     assert host_dlg.share_addr_value.isVisibleTo(host_dlg)
     assert host_dlg.share_addr_value.text() == f"192.168.1.42:{port}"
     assert host_dlg.start_btn.text() == "Host Game"
+    assert host_dlg.build_config().host == "192.168.1.42"
+    host_dlg.bind_combo.setCurrentIndex(host_dlg.bind_combo.findText("0.0.0.0"))
 
     host_cfg = host_dlg.build_config()
     host_dlg.close()

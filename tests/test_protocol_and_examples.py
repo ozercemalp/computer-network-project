@@ -8,8 +8,8 @@ from tcp_game.game import GameEngine
 from tcp_game.protocol import Packet, ProtocolState
 
 
-def test_slide_6_normal_three_packet_exchange() -> None:
-    """Case 1 / Slide 6: Starting state, exact fields, turn order, and scores."""
+def test_normal_three_packet_exchange() -> None:
+    """Case 1: Starting state, exact fields, turn order, and scores."""
     engine = GameEngine()
     assert engine.current_turn() == "A"
     assert engine.scores == {"A": 0, "B": 0}
@@ -35,8 +35,8 @@ def test_slide_6_normal_three_packet_exchange() -> None:
     assert engine.protocol.endpoint("B").last_ack_sent == 10
 
 
-def test_slide_11_scenario_1_rwnd_violation_and_rollback() -> None:
-    """Case 5 / Slide 11: A shrinks rwnd below 80 after receiving 20 bytes; B catches it; A retries."""
+def test_rwnd_violation_and_rollback() -> None:
+    """Case 5: A shrinks rwnd below 80 after receiving 20 bytes; B catches it; A retries."""
     engine = GameEngine()
 
     engine.submit_packet("A", Packet(seq=0, ack=0, rwnd=100, length=10))
@@ -68,8 +68,8 @@ def test_slide_11_scenario_1_rwnd_violation_and_rollback() -> None:
     assert engine.current_turn() == "B"
 
 
-def test_slide_16_three_dup_acks_and_go_back_n_full_trace() -> None:
-    """Cases 2 & 3 / Handout §3 / Slide 16: Full 10-packet trace + Go-Back-N replay (11-15)."""
+def test_three_dup_acks_and_go_back_n_full_trace() -> None:
+    """Cases 2 & 3: Full 10-packet trace + Go-Back-N replay (11-15)."""
     engine = GameEngine()
 
     trace = [
@@ -156,47 +156,105 @@ def test_retransmit_timing_not_earlier_not_later() -> None:
 
     # Retransmitting seq=10 is valid; after ack=20, skipping packet 5 (seq=40) is impossible.
     assert state.validate_packet("A", Packet(10, 35, 100, 10)).is_valid
+    assert not state.validate_packet("A", Packet(10, 35, 100, 30)).is_valid
     state.apply_packet("A", Packet(10, 35, 100, 10))
+    for ack in (30, 40):
+        assert not state.validate_packet("B", Packet(35, ack, 100, 5)).is_valid
     state.apply_packet("B", Packet(35, 20, 100, 5))
+    assert not state.validate_packet("A", Packet(20, 40, 100, 20)).is_valid
     assert not state.validate_packet("A", Packet(40, 40, 100, 10)).is_valid
     assert not state.validate_packet("A", Packet(10, 40, 100, 10)).is_valid
     assert state.validate_packet("A", Packet(20, 40, 100, 10)).is_valid
+
+
+def test_third_duplicate_allows_replay_even_when_no_new_byte_fits():
+    game = GameEngine()
+    for i, (seq, size) in enumerate(((0, 10), (10, 20), (30, 30), (60, 50))):
+        assert game.submit_packet("A", Packet(seq, i, 100, size)).accepted
+        assert game.submit_packet("B", Packet(i, 10, 100, 1)).accepted
+        assert game.pending_error is None
+    # B's right edge is 110, but A replays from 10 instead of sending at 110.
+    assert game.current_turn() == game.protocol.expected_sender() == "A"
+    assert game.protocol.available_window_for("A") == 100
+    assert game.protocol.validate_packet("A", Packet(10, 4, 100, 20)).is_valid
+    assert not game.protocol.validate_packet("A", Packet(10, 4, 100, 21)).is_valid
+
+
+def test_zero_window_cannot_consume_the_last_byte_needed_to_reopen():
+    game = GameEngine()
+    game.submit_packet("A", Packet(0, 0, 100, 100))
+    original = game.protocol.copy()
+    bad = game.submit_packet("B", Packet(0, 100, 0, 100))
+    assert bad.accepted and not bad.announced
+    assert game.pending_error and game.protocol == original
+    assert game.submit_error("A").event_type == "scenario_1"
+    assert game.scores == {"A": 1, "B": 0}
+    assert game.protocol == original and game.current_turn() == "B"
+    for side, pkt in [
+        ("B", Packet(0, 100, 0, 99)),
+        ("B", Packet(99, 100, 1, 1)),
+        ("A", Packet(100, 100, 100, 1)),
+    ]:
+        assert game.submit_packet(side, pkt).accepted
+        assert game.pending_error is None
+        assert game.current_turn() == game.protocol.expected_sender()
+
+
+def test_shrinking_window_below_outstanding_data_needs_an_update():
+    game = GameEngine()
+    for side, pkt in [
+        ("A", Packet(0, 0, 100, 10)),
+        ("B", Packet(0, 0, 100, 10)),
+        ("A", Packet(10, 10, 100, 90)),
+        ("B", Packet(10, 0, 10, 10)),
+    ]:
+        assert game.submit_packet(side, pkt).accepted
+        assert game.pending_error is None
+    assert game.current_turn() == game.protocol.expected_sender() == "B"
+    assert game.timeout_penalized_side() == "B"
+    assert game.submit_packet("B", Packet(20, 100, 10, 1)).accepted
+    assert game.pending_error is None and game.current_turn() == "A"
+    assert game.protocol.available_window_for("A") == 10
 
 
 def test_pretending_loss_of_packet_1_and_retransmitted_packet_lost_again() -> None:
     """Pretending Packet #1 was lost triggers fast retransmit on 3rd dup; losing retransmit needs 3 fresh dups."""
     state = ProtocolState()
 
-    # Packet #1 lost -> B repeats starting ack=0 three times (1st, 2nd, 3rd dup ACK).
+    # Packet #1 lost. Initial state is not an ACK received over the wire.
     state.apply_packet("A", Packet(0, 0, 100, 10))
-    state.apply_packet("B", Packet(0, 0, 100, 5))   # 1st dup ack=0
+    state.apply_packet("B", Packet(0, 0, 100, 5))   # first actual ACK 0
+    assert state.endpoint("A").dup_ack_count == 0
+    state.apply_packet("A", Packet(10, 5, 100, 10))
+    state.apply_packet("B", Packet(5, 0, 100, 5))   # 1st dup ack=0
     assert state.endpoint("A").dup_ack_count == 1
     assert not state.endpoint("A").must_retransmit
-    state.apply_packet("A", Packet(10, 5, 100, 10))
-    state.apply_packet("B", Packet(5, 0, 100, 5))   # 2nd dup ack=0
+    state.apply_packet("A", Packet(20, 10, 100, 10))
+    state.apply_packet("B", Packet(10, 0, 100, 5))  # 2nd dup ack=0
     assert state.endpoint("A").dup_ack_count == 2
     assert not state.endpoint("A").must_retransmit
-    state.apply_packet("A", Packet(20, 10, 100, 10))
-    state.apply_packet("B", Packet(10, 0, 100, 5))  # 3rd dup ack=0
+    assert not state.validate_packet("A", Packet(0, 15, 100, 10)).is_valid
+    state.apply_packet("A", Packet(30, 15, 100, 10))
+    state.apply_packet("B", Packet(15, 0, 100, 5))  # 3rd dup ack=0
     assert state.endpoint("A").must_retransmit is True
     assert state.endpoint("A").retransmit_seq == 0
 
     # A retransmits seq=0, len=10; B pretends that retransmission was ALSO lost!
-    assert state.validate_packet("A", Packet(0, 15, 100, 10)).is_valid
-    state.apply_packet("A", Packet(0, 15, 100, 10))
+    assert state.validate_packet("A", Packet(0, 20, 100, 10)).is_valid
+    state.apply_packet("A", Packet(0, 20, 100, 10))
     assert state.endpoint("A").dup_ack_count == 0
     assert state.endpoint("A").must_retransmit is False
 
-    state.apply_packet("B", Packet(15, 0, 100, 5))  # 1st fresh dup
+    state.apply_packet("B", Packet(20, 0, 100, 5))  # 1st fresh dup
     assert state.endpoint("A").dup_ack_count == 1
     assert not state.endpoint("A").must_retransmit
-    state.apply_packet("A", Packet(10, 20, 100, 10))
-    state.apply_packet("B", Packet(20, 0, 100, 5))  # 2nd fresh dup
-    state.apply_packet("A", Packet(20, 25, 100, 10))
-    state.apply_packet("B", Packet(25, 0, 100, 5))  # 3rd fresh dup -> retransmit again!
+    state.apply_packet("A", Packet(10, 25, 100, 10))
+    state.apply_packet("B", Packet(25, 0, 100, 5))  # 2nd fresh dup
+    state.apply_packet("A", Packet(20, 30, 100, 10))
+    state.apply_packet("B", Packet(30, 0, 100, 5))  # 3rd fresh dup -> retransmit again!
     assert state.endpoint("A").must_retransmit is True
     assert state.endpoint("A").retransmit_seq == 0
-    assert state.validate_packet("A", Packet(0, 30, 100, 10)).is_valid
+    assert state.validate_packet("A", Packet(0, 35, 100, 10)).is_valid
 
 
 @pytest.mark.parametrize(
@@ -212,11 +270,11 @@ def test_pretending_loss_of_packet_1_and_retransmitted_packet_lost_again() -> No
         (Packet(seq=1, ack=0, rwnd=100, length=10), False),   # skipped initial seq=0
         (Packet(seq=0, ack=-1, rwnd=100, length=10), False),  # negative ack
         (Packet(seq=0, ack=1, rwnd=100, length=10), False),   # ack unsent bytes on pkt 1
-        (Packet(seq=0, ack=0, rwnd=-100, length=10), False),  # transcript example: rwnd=-100
+        (Packet(seq=0, ack=0, rwnd=-100, length=10), False),  # Negative receive window
         (Packet(seq=0, ack=0, rwnd=-1, length=10), False),    # rwnd=-1
         (Packet(seq=0, ack=0, rwnd=99, length=10), False),    # shrank with 0 bytes received
-        (Packet(seq=0, ack=0, rwnd=101, length=10), False),   # exceeds initial 100 buffer
-        (Packet(seq=0, ack=0, rwnd=200, length=10), False),   # transcript example: rwnd=200
+        (Packet(seq=0, ack=0, rwnd=101, length=10), True),    # Rule 1 allows growth
+        (Packet(seq=0, ack=0, rwnd=200, length=10), True),
     ],
 )
 def test_invalid_field_boundaries_on_first_packet(pkt: Packet, expected_valid: bool) -> None:
@@ -253,10 +311,10 @@ def test_turn_order_and_rwnd_boundary_edges() -> None:
     assert engine.protocol.validate_packet("B", Packet(10, 100, 0, 10)).is_valid
     engine.submit_packet("B", Packet(10, 100, 0, 10))
 
-    # Reopening boundaries for B: rwnd=-1, 0, 101 invalid; rwnd=1 and rwnd=100 valid!
+    # A reopening window must be positive and may exceed the starting value.
     assert not engine.protocol.validate_packet("B", Packet(20, 100, -1, 10)).is_valid
     assert not engine.protocol.validate_packet("B", Packet(20, 100, 0, 10)).is_valid
-    assert not engine.protocol.validate_packet("B", Packet(20, 100, 101, 10)).is_valid
+    assert engine.protocol.validate_packet("B", Packet(20, 100, 101, 10)).is_valid
     assert engine.protocol.validate_packet("B", Packet(20, 100, 1, 10)).is_valid
     assert engine.protocol.validate_packet("B", Packet(20, 100, 100, 10)).is_valid
 
@@ -282,8 +340,8 @@ def test_small_rwnd_with_unacked_bytes_in_flight() -> None:
     assert state.validate_packet("A", Packet(95, 20, 100, 5)).is_valid
 
 
-def test_transcript_validation_rules_rwnd_length_and_ack() -> None:
-    """Explicit rules from the transcript: length>=1, 0<=rwnd<=100, non-boundary ack."""
+def test_ack_requires_a_transmitted_segment_boundary() -> None:
+    """A cumulative ACK may only advance to a boundary that was actually sent."""
     state = ProtocolState()
 
     state.apply_packet("A", Packet(0, 0, 100, 10))
@@ -292,7 +350,7 @@ def test_transcript_validation_rules_rwnd_length_and_ack() -> None:
     state.apply_packet("B", Packet(10, 10, 100, 10))  # 1st dup ack=10
     state.apply_packet("A", Packet(20, 20, 100, 10))
 
-    # Non-boundary ack (15, 25) is impossible ("kafandan atmışsın").
+    # Neither 15 nor 25 is a segment boundary.
     assert not state.validate_packet("B", Packet(20, 15, 100, 10)).is_valid
     assert not state.validate_packet("B", Packet(20, 25, 100, 10)).is_valid
     # Ack beyond sent bytes (40) or backward (0) is impossible.
@@ -300,8 +358,8 @@ def test_transcript_validation_rules_rwnd_length_and_ack() -> None:
     assert not state.validate_packet("B", Packet(20, 0, 100, 10)).is_valid
 
 
-def test_delayed_ack_advancement_both_transcript_variants() -> None:
-    """Transcript explicit explanation: delayed packet arriving before 3 dup ACKs (ack=20 or reordered ack=30)."""
+def test_ack_advances_after_delayed_or_reordered_delivery() -> None:
+    """A delayed segment can advance the ACK to 20 or 30 before three duplicate ACKs."""
     # Variant A: Packet 2 [10,20) arrives late before 3 dup ACKs; receiver ACKs only [10,20) -> ack=20.
     e_late = GameEngine()
     e_late.submit_packet("A", Packet(0, 0, 100, 10))    # Pkt 1 [0,10)
@@ -334,8 +392,8 @@ def test_delayed_ack_advancement_both_transcript_variants() -> None:
     assert e_reord.pending_error is None
 
 
-def test_rwnd_can_grow_up_to_100_but_not_shrink_past_received_bytes() -> None:
-    """Transcript & Slide 8: prev rwnd=20, receive 10 -> 10, 20, 100 ok; 5, 101, and 200 impossible."""
+def test_window_can_grow_beyond_initial_value_but_not_shrink_past_received_bytes() -> None:
+    """Receiving 10 bytes with a window of 20 leaves a lower bound of 10."""
     state = ProtocolState()
     state.apply_packet("A", Packet(0, 0, 100, 80))
     state.apply_packet("B", Packet(0, 80, 20, 10))
@@ -346,12 +404,26 @@ def test_rwnd_can_grow_up_to_100_but_not_shrink_past_received_bytes() -> None:
     assert state.validate_packet("B", Packet(10, 90, 100, 10)).is_valid
     assert not state.validate_packet("B", Packet(10, 90, 9, 10)).is_valid
     assert not state.validate_packet("B", Packet(10, 90, 5, 10)).is_valid
-    assert not state.validate_packet("B", Packet(10, 90, 101, 10)).is_valid
-    assert not state.validate_packet("B", Packet(10, 90, 200, 10)).is_valid
+    assert state.validate_packet("B", Packet(10, 90, 101, 10)).is_valid
+    assert state.validate_packet("B", Packet(10, 90, 200, 10)).is_valid
+
+
+def test_expanded_window_sets_both_send_limit_and_next_shrink_limit():
+    game = GameEngine()
+    game.submit_packet("A", Packet(0, 0, 100, 10))
+    game.submit_packet("B", Packet(0, 10, 110, 5))
+    assert game.pending_error is None
+    assert game.submit_error("A").event_type == "wrong_error"
+    assert game.scores == {"A": -1, "B": 0}
+    assert game.protocol.validate_packet("A", Packet(10, 5, 100, 110)).is_valid
+    assert not game.protocol.validate_packet("A", Packet(10, 5, 100, 111)).is_valid
+    game.submit_packet("A", Packet(10, 5, 100, 10))
+    assert game.protocol.validate_packet("B", Packet(5, 20, 100, 5)).is_valid
+    assert not game.protocol.validate_packet("B", Packet(5, 20, 99, 5)).is_valid
 
 
 def test_rwnd_zero_reopen_illegal_send_and_timeout_penalty() -> None:
-    """Case 4 / Transcript rwnd=0 rules: advertiser reopens >0, peer sending is impossible, timeout penalizes advertiser."""
+    """The advertiser must reopen a zero window and takes the timeout penalty. The peer must wait."""
     engine = GameEngine(timeout_seconds=15)
 
     # A sends 100 bytes; B's buffer fills completely -> B validly advertises rwnd=0!

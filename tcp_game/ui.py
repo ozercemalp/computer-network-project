@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import errno
 import subprocess
 import sys
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QIntValidator
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -30,12 +32,18 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QSpinBox,
     QSplitter,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
 
 from tcp_game.auto_player import AutoPlayer, AutoSettings
 from tcp_game.game import GameEngine, TurnOutcome
+from tcp_game.host_addresses import (
+    local_ipv4_addresses,
+    parse_join_address,
+    validate_bind_address,
+)
 from tcp_game.protocol import Packet, Side
 from tcp_game.timeline import TimelineWidget
 from tcp_game.transport import (
@@ -45,7 +53,6 @@ from tcp_game.transport import (
     make_bye_message,
     make_config_message,
     make_error_message,
-    make_hello_message,
     make_packet_message,
     make_reset_message,
     make_timeout_message,
@@ -92,6 +99,24 @@ class _NetworkBridge(QObject):
     message_received = Signal(dict)
 
 
+class _HostAddressCombo(QComboBox):
+    about_to_open = Signal()
+
+    def showPopup(self) -> None:  # noqa: N802
+        self.about_to_open.emit()
+        super().showPopup()
+
+
+class _AddressDelegate(QStyledItemDelegate):
+    """Keep the editor numeric while explaining the options in the popup."""
+
+    def initStyleOption(self, option, index) -> None:
+        super().initStyleOption(option, index)
+        description = index.data(Qt.ItemDataRole.UserRole)
+        if description:
+            option.text = f"{option.text}   ({description})" if option.text else description
+
+
 class SetupDialog(QDialog):
     """Startup dialog to choose game mode, two-player setup, and demo settings."""
 
@@ -105,14 +130,15 @@ class SetupDialog(QDialog):
         self.setWindowTitle("TCP Game — Session Setup")
         self.setMinimumWidth(470)
         cfg = initial or SessionConfig()
-        self._lan_ip = lan_ip or cfg.share_host or detect_lan_ipv4()
+        self._addresses: list[str] = []
+        self._lan_ip = "127.0.0.1"
 
         root = QVBoxLayout(self)
         root.setSpacing(12)
 
         intro = QLabel(
-            "Start a client–server TCP Game session.\n"
-            "Player A acts as the Server (sends Packet #1) and Player B connects as the Client."
+            "Player A hosts the game and sends the first packet.\n"
+            "Player B connects as the client."
         )
         intro.setWordWrap(True)
         root.addWidget(intro)
@@ -139,14 +165,14 @@ class SetupDialog(QDialog):
         tp_layout.setSpacing(6)
         self.local_two_player_radio = QRadioButton("Play on This Computer")
         local_desc = QLabel(
-            "Opens both Player A and Player B windows and connects them automatically."
+            "Opens both windows and connects them automatically."
         )
         local_desc.setWordWrap(True)
         local_desc.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; margin-left: 22px;")
 
         self.host_game_radio = QRadioButton("Host Game")
         host_desc = QLabel(
-            "Starts a LAN game as Player A and displays the address and port to share."
+            "Choose a local address and share it with Player B."
         )
         host_desc.setWordWrap(True)
         host_desc.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; margin-left: 22px;")
@@ -210,6 +236,24 @@ class SetupDialog(QDialog):
         self.join_host_edit.setPlaceholderText("e.g. 192.168.1.42 or 192.168.1.42:5000")
         self.net_form.addRow(self.join_host_label, self.join_host_edit)
 
+        self.bind_label = QLabel("Host Address:")
+        self.bind_combo = _HostAddressCombo()
+        self.bind_combo.setEditable(True)
+        self.bind_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.bind_combo.setCompleter(None)
+        self.bind_combo.setItemDelegate(_AddressDelegate(self.bind_combo))
+        self.bind_combo.lineEdit().setPlaceholderText("Enter a local IPv4 address")
+        self.bind_label.setBuddy(self.bind_combo)
+        self._refresh_host_choices(lan_ip)
+        if cfg.two_player_setup == "host":
+            self.bind_combo.setCurrentText(cfg.host)
+        self.net_form.addRow(self.bind_label, self.bind_combo)
+
+        self.bind_hint = QLabel()
+        self.bind_hint.setWordWrap(True)
+        self.bind_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.net_form.addRow(self.bind_hint)
+
         self.share_addr_label = QLabel("Share Address:")
         self.share_addr_value = QLabel()
         self.share_addr_value.setTextInteractionFlags(
@@ -218,13 +262,12 @@ class SetupDialog(QDialog):
         self.share_addr_value.setStyleSheet(
             f"color: {ACCENT_COLOR}; font-weight: bold;"
         )
-        self.net_form.addRow(self.share_addr_label, self.share_addr_value)
-
         self.port_label = QLabel("Port:")
         self.port_spin = QSpinBox()
         self.port_spin.setRange(1024, 65535)
         self.port_spin.setValue(cfg.port if cfg.port >= 1024 else 5000)
         self.net_form.addRow(self.port_label, self.port_spin)
+        self.net_form.addRow(self.share_addr_label, self.share_addr_value)
 
         self.timeout_label = QLabel("Response Timeout (Rule 3):")
         self.timeout_spin = QSpinBox()
@@ -270,12 +313,71 @@ class SetupDialog(QDialog):
         self.join_game_radio.toggled.connect(self._sync_visibility)
         self.server_radio.toggled.connect(self._sync_visibility)
         self.spawn_peer_cb.toggled.connect(self._sync_visibility)
+        self.bind_combo.about_to_open.connect(self._refresh_host_preview)
+        self.bind_combo.lineEdit().editingFinished.connect(self._refresh_host_preview)
+        self.bind_combo.currentTextChanged.connect(self._update_share_preview)
         self.port_spin.valueChanged.connect(self._update_share_preview)
-        self._update_share_preview()
         self._sync_visibility()
 
+    def _refresh_host_choices(self, preferred: str | None = None) -> None:
+        addresses = local_ipv4_addresses()
+        if addresses == self._addresses:
+            return
+        previous = self.bind_combo.currentText() if self._addresses else None
+        self._addresses = addresses
+        lan = [ip for ip in addresses if not ip.startswith("127.")]
+        preferred = preferred or detect_lan_ipv4()
+        self._lan_ip = preferred if preferred in lan else (lan[0] if lan else "127.0.0.1")
+        with QSignalBlocker(self.bind_combo):
+            self.bind_combo.clear()
+            for ip in dict.fromkeys([self._lan_ip, *addresses]):
+                if ip.startswith("127."):
+                    description = "This computer only"
+                else:
+                    description = "Auto-detected" if ip == self._lan_ip else "Local interface"
+                self.bind_combo.addItem(ip, description)
+            self.bind_combo.addItem("0.0.0.0", "All interfaces")
+            self.bind_combo.addItem("", "Custom IP address…")
+            if previous is not None:
+                self.bind_combo.setCurrentIndex(self.bind_combo.findText(previous))
+                if self.bind_combo.currentIndex() < 0:
+                    self.bind_combo.setEditText(previous)
+
+    def _refresh_host_preview(self) -> None:
+        # A Wi-Fi or VPN change can add or remove addresses during setup.
+        self._refresh_host_choices()
+        self._update_share_preview()
+
+    def _host_addresses(self) -> tuple[str, str]:
+        bind = validate_bind_address(self.bind_combo.currentText(), self._addresses)
+        return bind, self._lan_ip if bind == "0.0.0.0" else bind
+
     def _update_share_preview(self) -> None:
-        self.share_addr_value.setText(f"{self._lan_ip}:{self.port_spin.value()}")
+        hosting = self.two_player_radio.isChecked() and self.host_game_radio.isChecked()
+        if not hosting:
+            self.start_btn.setEnabled(True)
+            return
+        try:
+            bind, share = self._host_addresses()
+        except ValueError as exc:
+            self.start_btn.setEnabled(False)
+            self.share_addr_value.setText("—")
+            self.bind_hint.setStyleSheet("color: #b91c1c;")
+            self.bind_hint.setText(str(exc))
+            return
+
+        self.start_btn.setEnabled(True)
+        self.share_addr_value.setText(f"{share}:{self.port_spin.value()}")
+        self.bind_hint.setStyleSheet(f"color: {TEXT_SECONDARY};")
+        if bind == "0.0.0.0":
+            hint = "All interfaces. Give Player B the Share Address below."
+            if share.startswith("127."):
+                hint = "All interfaces selected. Only a local address is available to share."
+        elif bind.startswith("127."):
+            hint = "Only a player on this computer can join."
+        else:
+            hint = "Choose or type an IPv4 address assigned to this computer."
+        self.bind_hint.setText(hint)
 
     def _set_form_row_visible(self, label: QWidget, field: QWidget, visible: bool) -> None:
         label.setVisible(visible)
@@ -295,14 +397,14 @@ class SetupDialog(QDialog):
 
         self._set_form_row_visible(self.host_label, self.host_edit, is_auto)
         self._set_form_row_visible(self.join_host_label, self.join_host_edit, is_join_tp)
+        self._set_form_row_visible(self.bind_label, self.bind_combo, is_host_tp)
+        self.bind_hint.setVisible(is_host_tp)
         self._set_form_row_visible(self.share_addr_label, self.share_addr_value, is_host_tp)
         self._set_form_row_visible(self.port_label, self.port_spin, True)
         self._set_form_row_visible(self.timeout_label, self.timeout_spin, not is_join_tp)
 
         self.spawn_peer_cb.setVisible(is_auto and is_server)
-        if not (is_auto and is_server):
-            self.spawn_peer_cb.setChecked(False)
-        manual_auto_window = is_auto and not self.spawn_peer_cb.isChecked()
+        manual_auto_window = is_auto and not (is_server and self.spawn_peer_cb.isChecked())
         self.this_window_auto_cb.setVisible(manual_auto_window)
         if not manual_auto_window:
             self.this_window_auto_cb.setChecked(False)
@@ -311,22 +413,26 @@ class SetupDialog(QDialog):
             self.start_btn.setText("Start Both Windows")
         elif is_host_tp:
             self.start_btn.setText("Host Game")
+            self._refresh_host_choices()
         elif is_join_tp:
             self.start_btn.setText("Join Game")
         else:
             self.start_btn.setText("Start Game")
 
+        self._update_share_preview()
         self.adjustSize()
 
     def _on_accept_clicked(self) -> None:
+        if self.two_player_radio.isChecked() and self.host_game_radio.isChecked():
+            self._refresh_host_preview()
+            if not self.start_btn.isEnabled():
+                self.bind_combo.setFocus()
+                return
         if self.two_player_radio.isChecked() and self.join_game_radio.isChecked():
-            host, _ = parse_host_and_port(self.join_host_edit.text(), int(self.port_spin.value()))
-            if not host:
-                QMessageBox.warning(
-                    self,
-                    "Host Address Required",
-                    "Please enter the host's IP address or hostname to join a game.",
-                )
+            try:
+                parse_join_address(self.join_host_edit.text(), self.port_spin.value())
+            except ValueError as exc:
+                QMessageBox.warning(self, "Invalid Host Address", str(exc))
                 self.join_host_edit.setFocus()
                 return
         self.accept()
@@ -348,23 +454,24 @@ class SetupDialog(QDialog):
                     two_player_setup="local",
                 )
             if self.host_game_radio.isChecked():
+                bind, share = self._host_addresses()
                 return SessionConfig(
                     mode="two_player",
                     role="server",
                     control="human",
-                    host="0.0.0.0",
+                    host=bind,
                     port=port,
                     timeout_seconds=timeout,
                     spawn_auto_peer=False,
                     two_player_setup="host",
-                    share_host=self._lan_ip,
+                    share_host=share,
                 )
-            join_host, join_port = parse_host_and_port(self.join_host_edit.text(), port)
+            join_host, join_port = parse_join_address(self.join_host_edit.text(), port)
             return SessionConfig(
                 mode="two_player",
                 role="client",
                 control="human",
-                host=join_host or "127.0.0.1",
+                host=join_host,
                 port=join_port,
                 timeout_seconds=timeout,
                 spawn_auto_peer=False,
@@ -419,10 +526,11 @@ class MainWindow(QMainWindow):
         self.transport: SocketTransport | None = None
         self._peer_process: subprocess.Popen[bytes] | None = None
         self._connected = False
-        self._was_disconnected = False
+        self._connection_issue: str | None = None
         self._share_address: str = ""
         self._seconds_remaining = config.timeout_seconds
         self._syncing_controls = False
+        self._awaiting_window_check = False
 
         self._bridge = _NetworkBridge(self)
         self._bridge.connected.connect(self._on_connected)
@@ -432,6 +540,7 @@ class MainWindow(QMainWindow):
 
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setInterval(1000)
+        self._countdown_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._countdown_timer.timeout.connect(self._on_countdown_tick)
 
         self._auto_timer = QTimer(self)
@@ -742,24 +851,20 @@ class MainWindow(QMainWindow):
             on_disconnected=self._bridge.disconnected.emit,
             on_error=self._bridge.error.emit,
         )
-        try:
-            self.transport.start()
-        except OSError as exc:
-            self._append_log(f"[ERROR] Failed to start {self.config.role}: {exc}")
-            QMessageBox.critical(self, "Network Error", f"Could not start socket:\n{exc}")
-            return
+        self.transport.start()
 
         if self.config.role == "server":
             bound_port = self.transport.bound_port
-            is_lan_host = self.config.two_player_setup == "host" or self.config.host == "0.0.0.0"
-            if is_lan_host:
-                share_host = self.config.share_host or detect_lan_ipv4()
+            if self.config.two_player_setup == "host" or self.config.host == "0.0.0.0":
+                share_host = self.config.host
+                if share_host == "0.0.0.0":
+                    share_host = self.config.share_host or detect_lan_ipv4()
                 self._share_address = f"{share_host}:{bound_port}"
                 self.conn_label.setText(f"Share to join: {self._share_address}")
                 self.conn_label.setStyleSheet(f"color: {ACCENT_COLOR}; font-weight: bold;")
                 self.copy_addr_btn.setVisible(True)
                 self._append_log(
-                    f"Hosting LAN game on {self.config.host}:{bound_port}."
+                    f"Hosting game on {self.config.host}:{bound_port}."
                 )
                 self._append_log(
                     f"Share this address with Player B: {self._share_address}"
@@ -800,7 +905,7 @@ class MainWindow(QMainWindow):
             "auto",
             "--headless",
             "--host",
-            "127.0.0.1",
+            "127.0.0.1" if self.config.host == "0.0.0.0" else self.config.host,
             "--port",
             str(port),
             "--timeout",
@@ -815,31 +920,38 @@ class MainWindow(QMainWindow):
 
     def _on_connected(self, peer_host: str, peer_port: int) -> None:
         self._connected = True
-        self._was_disconnected = False
+        self._connection_issue = None
         self.copy_addr_btn.setVisible(False)
         self.conn_label.setText(f"Connected ({peer_host}:{peer_port})")
         self.conn_label.setStyleSheet(f"color: {TEXT_SECONDARY};")
         self._append_log(f"Connected to peer at {peer_host}:{peer_port}.")
 
         if self.config.role == "server" and self.transport is not None:
-            self.transport.send(
-                make_hello_message(
-                    mode=self.config.mode,
-                    timeout_seconds=self.engine.timeout_seconds,
-                    allow_impossible=self.impossible_cb.isChecked(),
-                    allow_pretend_loss=self.pretend_loss_cb.isChecked(),
-                )
+            self.transport.send_hello(
+                mode=self.config.mode,
+                timeout_seconds=self.engine.timeout_seconds,
+                allow_impossible=self.impossible_cb.isChecked(),
+                allow_pretend_loss=self.pretend_loss_cb.isChecked(),
             )
         self._refresh_ui()
         self._schedule_auto_if_needed()
 
     def _on_disconnected(self, reason: str) -> None:
+        join_failed = self.config.role == "client" and not self._connected
         self._connected = False
-        self._was_disconnected = True
         self._countdown_timer.stop()
         self._auto_timer.stop()
         self.copy_addr_btn.setVisible(False)
-        self.conn_label.setText("Disconnected")
+        if join_failed:
+            self.conn_label.setText("Could not join game")
+            self._connection_issue = "Check host address and port"
+            reason = (
+                f"Could not connect to {self.config.host}:{self.config.port}. "
+                "Check that Player A is hosting and confirm the address and port."
+            )
+        else:
+            self.conn_label.setText("Disconnected")
+            self._connection_issue = "Session disconnected"
         self.conn_label.setStyleSheet(f"color: {TEXT_MUTED};")
         self._append_log(f"[Connection] {reason}")
         self._refresh_ui()
@@ -848,7 +960,13 @@ class MainWindow(QMainWindow):
         self._append_log(f"[Network Error] {detail}")
 
     def _on_message_received(self, msg: dict[str, Any]) -> None:
+        if self.transport and not self.transport.accept_message(msg):
+            return
         msg_type = msg.get("type")
+        if msg_type == "wait":
+            self._awaiting_window_check = False
+            self._refresh_ui()
+            return
         if msg_type == "bye":
             self._append_log("Peer ended the game.")
             return
@@ -863,10 +981,8 @@ class MainWindow(QMainWindow):
                     self._update_timeline_labels()
                 if "timeout_seconds" in msg:
                     t = max(5, min(600, int(msg["timeout_seconds"])))
-                    self.engine.timeout_seconds = t
                     self.timeout_spin.setValue(t)
-                    if not self.engine.has_started or self._seconds_remaining > t:
-                        self._seconds_remaining = t
+                    self._set_timeout(t)
                 if "allow_impossible" in msg:
                     self.impossible_cb.setChecked(bool(msg["allow_impossible"]))
                 if "allow_pretend_loss" in msg:
@@ -897,6 +1013,11 @@ class MainWindow(QMainWindow):
             pkt = Packet.from_dict(msg)
             outcome = self.engine.submit_packet(sender, pkt)
             self._handle_outcome(sender, outcome, packet=pkt)
+            if (
+                self.auto_player and self.transport and sender != self.side
+                and self.engine.machine_should_wait_for_window(sender)
+            ):
+                self.transport.confirm_wait()
             self._schedule_auto_if_needed()
             return
 
@@ -912,6 +1033,12 @@ class MainWindow(QMainWindow):
             outcome = self.engine.apply_timeout(penalized)
             self._handle_outcome(penalized, outcome)
             self._schedule_auto_if_needed()
+
+    def _request_move(self, message: dict[str, Any]) -> bool:
+        if self.transport and self.transport.request_move(message):
+            self._refresh_ui()
+            return True
+        return False
 
     def _on_send_packet_clicked(self) -> None:
         if not self._connected or self.config.control != "human":
@@ -945,21 +1072,24 @@ class MainWindow(QMainWindow):
             )
             return
 
-        outcome = self.engine.submit_packet(self.side, packet)
-        if not outcome.accepted:
-            QMessageBox.information(self, "Turn Order", outcome.announcement)
-            return
-
-        if self.transport is not None:
-            self.transport.send(make_packet_message(self.side, packet))
+        message = make_packet_message(self.side, packet)
+        if not self._request_move(message):
+            outcome = self.engine.submit_packet(self.side, packet)
+            if not outcome.accepted:
+                QMessageBox.information(self, "Turn Order", outcome.announcement)
+                return
+            if self.transport is not None:
+                self.transport.send(message)
+            self._handle_outcome(self.side, outcome, packet=packet)
 
         for field in (self.seq_edit, self.ack_edit, self.rwnd_edit, self.length_edit):
             field.clear()
         self.seq_edit.setFocus()
-        self._handle_outcome(self.side, outcome, packet=packet)
 
     def _on_send_error_clicked(self) -> None:
         if not self._connected or self.config.control != "human":
+            return
+        if self._request_move(make_error_message(self.side)):
             return
         outcome = self.engine.submit_error(self.side)
         if not outcome.accepted:
@@ -969,12 +1099,17 @@ class MainWindow(QMainWindow):
             self.transport.send(make_error_message(self.side))
         self._handle_outcome(self.side, outcome)
 
+    def _set_timeout(self, seconds: int) -> None:
+        if self.engine.timeout_seconds != seconds:
+            self.engine.timeout_seconds = seconds
+            self._seconds_remaining = seconds
+            if self._countdown_timer.isActive():
+                self._countdown_timer.start()
+
     def _on_settings_changed(self) -> None:
         if self._syncing_controls:
             return
-        self.engine.timeout_seconds = int(self.timeout_spin.value())
-        if not self.engine.has_started or self._seconds_remaining > self.engine.timeout_seconds:
-            self._seconds_remaining = self.engine.timeout_seconds
+        self._set_timeout(self.timeout_spin.value())
         self._apply_local_auto_settings()
         if self._connected and self.transport is not None:
             self.transport.send(
@@ -1000,13 +1135,18 @@ class MainWindow(QMainWindow):
 
     def _on_reset_clicked(self) -> None:
         if self._connected and self.transport is not None:
-            self.transport.send(make_reset_message())
+            if self._request_move(make_reset_message()):
+                return
+            self.transport.reset_round()
         self._perform_local_reset(announce="Game reset to starting state (seq=0, ack=0, rwnd=100, Score 0 – 0).")
 
     def _perform_local_reset(self, announce: str) -> None:
         self._countdown_timer.stop()
         self._auto_timer.stop()
         self.engine.reset()
+        self._awaiting_window_check = False
+        for field in (self.seq_edit, self.ack_edit, self.rwnd_edit, self.length_edit):
+            field.clear()
         if self.auto_player is not None:
             self.auto_player.reset()
         self._seconds_remaining = self.engine.timeout_seconds
@@ -1021,7 +1161,17 @@ class MainWindow(QMainWindow):
         packet: Packet | None = None,
     ) -> None:
         if not outcome.accepted:
+            self._refresh_ui()
             return
+
+        # A human may owe a consecutive packet. Give the machine the chance
+        # to catch an impossible advertisement before enabling that follow-up.
+        if outcome.event_type != "timeout":
+            self._awaiting_window_check = (
+                self.config.mode == "auto" and self.config.control == "human"
+                and sender == self.side and outcome.event_type == "packet"
+                and self.engine.window_update_sender == self.side
+            )
 
         if outcome.entry is not None and outcome.entry.kind == "packet" and packet is not None:
             num = outcome.entry.packet_number
@@ -1038,8 +1188,7 @@ class MainWindow(QMainWindow):
         # Reset the Rule 3 response timer whenever a packet, ERROR, or timeout happens.
         if self.engine.has_started and self._connected:
             self._seconds_remaining = self.engine.timeout_seconds
-            if not self._countdown_timer.isActive():
-                self._countdown_timer.start()
+            self._countdown_timer.start()
 
         self._refresh_ui()
 
@@ -1061,28 +1210,37 @@ class MainWindow(QMainWindow):
         self._update_timer_label()
 
     def _schedule_auto_if_needed(self) -> None:
-        if self.auto_player is None or not self._connected:
+        if self.auto_player is None or not self._connected or not self.transport:
             return
-        action = self.auto_player.decide(self.engine)
-        if action.kind == "wait":
+        if self.transport.awaiting_echo:
+            return
+        if not self.engine.can_send_packet(self.side) and not self.engine.can_send_error(self.side):
             return
         delay_ms = 1000 if self.engine.visible_zero_window_advertiser == self.side else 350
         self._auto_timer.start(delay_ms)
 
     def _run_auto_turn(self) -> None:
-        if self.auto_player is None or not self._connected:
+        if self.auto_player is None or not self._connected or not self.transport:
+            return
+        if self.transport.awaiting_echo:
             return
         action = self.auto_player.decide(self.engine)
         if action.kind == "error":
+            if self._request_move(make_error_message(self.side)):
+                return
             outcome = self.engine.submit_error(self.side)
             if outcome.accepted and self.transport is not None:
                 self.transport.send(make_error_message(self.side))
                 self._handle_outcome(self.side, outcome)
         elif action.kind == "packet" and action.packet is not None:
+            if self._request_move(make_packet_message(self.side, action.packet)):
+                return
             outcome = self.engine.submit_packet(self.side, action.packet)
             if outcome.accepted and self.transport is not None:
                 self.transport.send(make_packet_message(self.side, action.packet))
                 self._handle_outcome(self.side, outcome, packet=action.packet)
+        else:
+            return
         self._schedule_auto_if_needed()
 
     def _refresh_ui(self) -> None:
@@ -1091,8 +1249,11 @@ class MainWindow(QMainWindow):
         self.timeline.set_entries(self.engine.entries, scores=scores)
 
         is_human = self.config.control == "human"
-        can_packet = self._connected and is_human and self.engine.can_send_packet(self.side)
-        can_error = self._connected and is_human and self.engine.can_send_error(self.side)
+        pending = self.transport is not None and self.transport.awaiting_echo
+        ready = self._connected and is_human and not pending and not self._awaiting_window_check
+        can_packet = ready and self.engine.can_send_packet(self.side)
+        can_error = ready and self.engine.can_send_error(self.side)
+        self.reset_btn.setEnabled(not pending)
 
         for field in (self.seq_edit, self.ack_edit, self.rwnd_edit, self.length_edit):
             field.setEnabled(can_packet)
@@ -1100,8 +1261,8 @@ class MainWindow(QMainWindow):
         self.send_error_btn.setEnabled(can_error)
 
         if not self._connected:
-            if self._was_disconnected:
-                self.turn_label.setText("Session disconnected")
+            if self._connection_issue:
+                self.turn_label.setText(self._connection_issue)
                 self.turn_label.setStyleSheet(f"color: {TEXT_MUTED};")
             else:
                 self.turn_label.setText("Waiting for peer connection…")
@@ -1118,6 +1279,12 @@ class MainWindow(QMainWindow):
                         f"rwnd=0 active — waiting for Player {zwa} to reopen rwnd > 0"
                     )
                     self.turn_label.setStyleSheet(f"color: {TEXT_SECONDARY};")
+            elif self.engine.window_update_sender == turn:
+                self.turn_label.setText(
+                    "Window full — update ACK or rwnd" if turn == self.side
+                    else f"Waiting for Player {turn} to update ACK or rwnd"
+                )
+                self.turn_label.setStyleSheet(f"color: {ACCENT_COLOR};")
             elif turn == self.side:
                 if is_human:
                     self.turn_label.setText(f"Your turn (Player {self.side})")
@@ -1218,8 +1385,7 @@ def create_session_windows(config: SessionConfig) -> list[MainWindow]:
             two_player_setup="local",
         )
         win_a = MainWindow(config=server_cfg, auto_start_network=True)
-        if win_a.transport is None:
-            return [win_a]
+        assert win_a.transport is not None
         client_cfg = SessionConfig(
             mode="two_player",
             role="client",
@@ -1245,13 +1411,25 @@ def launch_gui(initial_config: SessionConfig | None = None, show_dialog: bool = 
     app.setApplicationName("TCP Game")
 
     config = initial_config or SessionConfig()
-    if show_dialog:
-        dialog = SetupDialog(initial=config)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return 0
-        config = dialog.build_config()
-
-    windows = create_session_windows(config)
+    dialog = SetupDialog(initial=config) if show_dialog else None
+    while True:
+        if dialog is not None:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return 0
+            config = dialog.build_config()
+        try:
+            windows = create_session_windows(config)
+            break
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                detail = f"Port {config.port} is already in use. Choose another port."
+            elif exc.errno == errno.EADDRNOTAVAIL:
+                detail = f"{config.host} is no longer available. Choose another local address."
+            else:
+                detail = f"Could not start the game.\n{exc}"
+            QMessageBox.critical(dialog, "Network Error", detail)
+            if dialog is None:
+                return 1
     for window in windows:
         window.show()
     return app.exec()
