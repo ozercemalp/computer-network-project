@@ -89,12 +89,21 @@ def test_auto_duplicate_acks_and_go_back_n():
         ]:
             _exchange(win, Packet(seq, ack, 100, 10), Packet(reply_seq, seq + 10, 100, 10))
 
-        # ACK 40 cannot skip the two packets B still has to replay.
+        # ACK 40 cannot skip the two packets B still has to replay (slide 23).
         early = Packet(50, 40, 100, 10)
         _send(win, early)
         _check_machine_catch(win, early)
         for seq, ack in [(50, 20), (60, 30), (70, 40)]:
             _exchange(win, Packet(seq, ack, 100, 10), Packet(ack, seq + 10, 100, 10), (0, 1))
+
+
+def test_auto_accepts_large_opening_and_enforces_new_window():
+    with _auto_game() as win:
+        _exchange(win, Packet(0, 0, 200, 10), Packet(0, 10, 100, 10))
+        bad = Packet(10, 10, 189, 10)
+        _send(win, bad)
+        _check_machine_catch(win, bad)
+        _exchange(win, Packet(10, 10, 190, 10), Packet(10, 20, 100, 10), (0, 1))
 
 
 def test_auto_accepts_growth_and_checks_the_new_shrink_limit():

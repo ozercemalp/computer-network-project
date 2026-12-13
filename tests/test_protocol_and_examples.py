@@ -8,8 +8,8 @@ from tcp_game.game import GameEngine
 from tcp_game.protocol import Packet, ProtocolState
 
 
-def test_normal_three_packet_exchange() -> None:
-    """Case 1: Starting state, exact fields, turn order, and scores."""
+def test_slide_6_normal_three_packet_exchange() -> None:
+    """Case 1 / Slide 6: Starting state, exact fields, turn order, and scores."""
     engine = GameEngine()
     assert engine.current_turn() == "A"
     assert engine.scores == {"A": 0, "B": 0}
@@ -35,8 +35,8 @@ def test_normal_three_packet_exchange() -> None:
     assert engine.protocol.endpoint("B").last_ack_sent == 10
 
 
-def test_rwnd_violation_and_rollback() -> None:
-    """Case 5: A shrinks rwnd below 80 after receiving 20 bytes; B catches it; A retries."""
+def test_slide_11_scenario_1_rwnd_violation_and_rollback() -> None:
+    """Case 5 / Slide 11: A shrinks rwnd below 80 after receiving 20 bytes; B catches it; A retries."""
     engine = GameEngine()
 
     engine.submit_packet("A", Packet(seq=0, ack=0, rwnd=100, length=10))
@@ -68,8 +68,8 @@ def test_rwnd_violation_and_rollback() -> None:
     assert engine.current_turn() == "B"
 
 
-def test_three_dup_acks_and_go_back_n_full_trace() -> None:
-    """Cases 2 & 3: Full 10-packet trace + Go-Back-N replay (11-15)."""
+def test_slide_16_three_dup_acks_and_go_back_n_full_trace() -> None:
+    """Cases 2 & 3 / Handout §3 / Slide 16: Full 10-packet trace + Go-Back-N replay (11-15)."""
     engine = GameEngine()
 
     trace = [
@@ -273,14 +273,37 @@ def test_pretending_loss_of_packet_1_and_retransmitted_packet_lost_again() -> No
         (Packet(seq=0, ack=0, rwnd=-100, length=10), False),  # Negative receive window
         (Packet(seq=0, ack=0, rwnd=-1, length=10), False),    # rwnd=-1
         (Packet(seq=0, ack=0, rwnd=99, length=10), False),    # shrank with 0 bytes received
-        (Packet(seq=0, ack=0, rwnd=101, length=10), True),    # Rule 1 allows growth
+        (Packet(seq=0, ack=0, rwnd=101, length=10), True),
         (Packet(seq=0, ack=0, rwnd=200, length=10), True),
+        (Packet(seq=0, ack=0, rwnd=200, length=101), False),  # B still offers only 100 bytes
     ],
 )
 def test_invalid_field_boundaries_on_first_packet(pkt: Packet, expected_valid: bool) -> None:
     """Exhaustive boundary checks for seq, ack, rwnd, and length on Packet #1."""
     state = ProtocolState()
     assert state.validate_packet("A", pkt).is_valid is expected_valid
+
+
+def test_opening_window_follows_valid_history_across_retry_and_reset():
+    game = GameEngine()
+    large = Packet(0, 0, 200, 10)
+    sent = game.submit_packet("A", Packet(0, 0, 99, 10))
+    assert sent.accepted and not sent.announced
+    assert game.submit_error("B").event_type == "scenario_1"
+    assert game.current_turn() == "A" and game.protocol.last_packet is None
+
+    game.submit_packet("A", large)
+    assert game.pending_error is None
+    assert game.protocol.available_window_for("B") == 200
+    assert game.protocol.available_window_for("A") == 90
+    # B can repeat ACK 0 for a lost opening and still increase its window.
+    game.submit_packet("B", large)
+    assert game.pending_error is None
+    assert game.protocol.endpoint("B").last_rwnd_sent == 200
+    game.reset()
+    assert game.protocol.available_window_for("B") == 100
+    assert game.protocol.validate_packet("A", large).is_valid
+    assert not game.protocol.validate_packet("A", Packet(0, 0, 99, 10)).is_valid
 
 
 def test_turn_order_and_rwnd_boundary_edges() -> None:
@@ -393,7 +416,7 @@ def test_ack_advances_after_delayed_or_reordered_delivery() -> None:
 
 
 def test_window_can_grow_beyond_initial_value_but_not_shrink_past_received_bytes() -> None:
-    """Receiving 10 bytes with a window of 20 leaves a lower bound of 10."""
+    """Revised Rule 1 and slide 8 give a lower bound of 10 after receiving 10 at 20."""
     state = ProtocolState()
     state.apply_packet("A", Packet(0, 0, 100, 80))
     state.apply_packet("B", Packet(0, 80, 20, 10))

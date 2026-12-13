@@ -124,7 +124,7 @@ class GameEngine:
             return side == self.pending_error.offender
         if self.window_update_sender is not None:
             # Advertiser must reopen rwnd > 0; peer may also attempt an illegal send
-            # (which the advertiser can catch with ERROR).
+            # (which the advertiser can catch with ERROR per the instructor's rule).
             return True
         return side == self.current_turn()
 

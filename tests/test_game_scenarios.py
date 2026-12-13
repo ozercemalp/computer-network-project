@@ -1,4 +1,4 @@
-"""Tests for scoring and packet handling in two-player and Auto modes."""
+"""Tests covering all 6 graded demo cases in Two-Player and Auto modes."""
 
 from __future__ import annotations
 

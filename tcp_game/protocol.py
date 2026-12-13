@@ -9,7 +9,7 @@ Side = Literal["A", "B"]
 
 INITIAL_SEQ = 0
 INITIAL_ACK = 0
-INITIAL_RWND = 100  # The window can grow beyond this initial value.
+INITIAL_RWND = 100  # Starting advertisement, not an upper bound (revised Rule 1).
 MIN_LENGTH = 1
 DUP_ACK_THRESHOLD = 3  # 3 duplicate ACKs = same ACK number received 4 times
 
@@ -197,7 +197,7 @@ class ProtocolState:
                 f"length must be at least {MIN_LENGTH} (got {packet.length}).",
             )
 
-        # 2. Zero-window flow control.
+        # 2. Zero-window flow-control rule (instructor's explicit rule):
         #    When peer advertised rwnd = 0, sender must wait for peer to reopen rwnd > 0.
         if self.zero_window_advertiser == peer_side:
             return ValidationResult(

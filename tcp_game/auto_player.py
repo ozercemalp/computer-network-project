@@ -64,7 +64,7 @@ class AutoPlayer:
         peer_side = other_side(self.side)
         pending = engine.pending_error
 
-        # 1. The machine always challenges an impossible packet.
+        # 1. Machine NEVER misses a human's impossible packet (instructor's explicit rule).
         if (
             pending is not None
             and pending.offender == peer_side

@@ -22,9 +22,9 @@ def app():
 def setup(app, monkeypatch):
     from tcp_game import ui
 
-    addresses = ["127.0.0.1", "192.168.1.42", "192.0.2.42"]
+    addresses = ["127.0.0.1", "192.168.1.42", "10.2.0.2"]
     monkeypatch.setattr(ui, "local_ipv4_addresses", lambda: addresses.copy())
-    monkeypatch.setattr(ui, "detect_lan_ipv4", lambda: "192.0.2.42")
+    monkeypatch.setattr(ui, "detect_lan_ipv4", lambda: "10.2.0.2")
     dialog = ui.SetupDialog()
     dialog.show()
     dialog.two_player_radio.click()
@@ -42,10 +42,10 @@ def test_host_picker_and_share_preview(app, setup):
     combo = setup.bind_combo
     assert combo.isVisible() and combo.isEditable()
     assert [combo.itemText(i) for i in range(combo.count())] == [
-        "192.0.2.42", "127.0.0.1", "192.168.1.42", "0.0.0.0", ""
+        "10.2.0.2", "127.0.0.1", "192.168.1.42", "0.0.0.0", ""
     ]
-    assert setup.build_config().host == "192.0.2.42"
-    assert setup.share_addr_value.text() == "192.0.2.42:5000"
+    assert setup.build_config().host == "10.2.0.2"
+    assert setup.share_addr_value.text() == "10.2.0.2:5000"
     setup.port_spin.setValue(5123)
 
     def choose(text):
@@ -62,7 +62,7 @@ def test_host_picker_and_share_preview(app, setup):
         choose(ip)
         cfg = setup.build_config()
         assert cfg.host == ip
-        assert cfg.share_host == ("192.0.2.42" if ip == "0.0.0.0" else ip)
+        assert cfg.share_host == ("10.2.0.2" if ip == "0.0.0.0" else ip)
         assert setup.share_addr_value.text() == f"{cfg.share_host}:5123"
 
     choose("")  # Custom IP address
@@ -118,14 +118,14 @@ def test_missing_interface_blocks_start_and_updates_wildcard_preview(setup, monk
 
 
 def test_new_interface_is_available_without_leaving_setup(setup, monkeypatch):
-    ips = ["127.0.0.1", "192.0.2.42", "192.168.10.2"]
+    ips = ["127.0.0.1", "10.2.0.2", "192.168.10.2"]
     monkeypatch.setattr("tcp_game.ui.local_ipv4_addresses", lambda: ips.copy())
     combo = setup.bind_combo
     combo.showPopup()
     combo.hidePopup()
     assert combo.findText("192.168.10.2") >= 0
     assert combo.findText("192.168.1.42") == -1
-    assert setup.build_config().host == "192.0.2.42"
+    assert setup.build_config().host == "10.2.0.2"
 
     combo.setEditText("192.168.10.3")
     assert not setup.start_btn.isEnabled()

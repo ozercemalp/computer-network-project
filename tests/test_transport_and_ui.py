@@ -399,8 +399,8 @@ def _assert_windows_in_sync(win_a, win_b) -> None:
         )
 
 
-def test_pyside6_two_windows_stay_in_sync_during_retransmission() -> None:
-    """Check the turn labels, scores and timeline in both windows during Go-Back-N."""
+def test_pyside6_two_windows_cases_1_2_3_worked_slide_16_exchange() -> None:
+    """Two connected PySide6 windows replay Slide 16 (Cases 1, 2, 3) verifying turn labels, scores, and timeline."""
     _, pump, win_a, win_b = _make_qt_pair()
     try:
         # Initial turn indicators & button states before Packet #1.
@@ -495,7 +495,7 @@ def test_pyside6_two_windows_cases_5_6_reset_export_and_disconnect(tmp_path: Pat
     """Two PySide6 windows test Scenario 1, Wrong ERROR, Scenarios 2 & 3, Reset, PNG export, and Disconnect cleanup."""
     _, pump, win_a, win_b = _make_qt_pair(timeout_seconds=30)
     try:
-        # Case 5 (Scenario 1): silent impossible rwnd=50, B clicks Send ERROR -> +1 B, rollback to A.
+        # Case 5 (Slide 11 Scenario 1): silent impossible rwnd=50, B clicks Send ERROR -> +1 B, rollback to A.
         _ui_send_packet(win_a, win_b, pump, Packet(0, 0, 100, 10))
         _ui_send_packet(win_b, win_a, pump, Packet(0, 10, 100, 20))
         _ui_send_packet(win_a, win_b, pump, Packet(10, 20, 50, 10))  # impossible!

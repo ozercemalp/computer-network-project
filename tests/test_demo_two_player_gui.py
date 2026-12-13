@@ -34,7 +34,7 @@ def _check_windows(a, b, turn, scores, *, closed=False):
 
 
 def _play_demo(a, b, pump):
-    """Simulate loss of B's data with unequal segment sizes."""
+    """Reverse the loss direction from slide 16 and use unequal segment sizes."""
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
 
@@ -200,6 +200,21 @@ def _send_now(window, *fields):
     for name, value in Packet(*fields).to_dict().items():
         getattr(window, f"{name}_edit").setText(str(value))
     window.send_packet_btn.click()
+
+
+def test_wrong_error_on_window_growth_by_either_player(pair):
+    a, b, pump = pair
+    _ui_send_packet(a, b, pump, Packet(0, 0, 200, 10))
+    _check_windows(a, b, "B", (0, 0))
+    _ui_send_error(b, a, pump)
+    _check_windows(a, b, "B", (0, -1))
+    assert not a.engine.entries[0].cancelled
+    assert a.engine.entries[-1].kind == "error_wrong"
+
+    _ui_send_packet(b, a, pump, Packet(0, 10, 200, 10))
+    _ui_send_error(a, b, pump)
+    _check_windows(a, b, "A", (-1, -1))
+    assert a.engine.entries[-1].kind == "error_wrong"
 
 
 def test_zero_window_reopen_crosses_illegal_send(pair):

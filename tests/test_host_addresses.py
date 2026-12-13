@@ -30,26 +30,26 @@ def test_local_ipv4_addresses_filters_and_deduplicates_interfaces(monkeypatch) -
 
     devices = [
         interface(active, "127.0.0.1", "::1"),
-        interface(active, "192.0.2.42", "2001:db8::1", "192.168.1.42"),
-        interface(active, "192.0.2.42", "0.0.0.0", "224.0.0.1", "255.255.255.255"),
+        interface(active, "10.2.0.2", "2001:db8::1", "192.168.1.42"),
+        interface(active, "10.2.0.2", "0.0.0.0", "224.0.0.1", "255.255.255.255"),
         interface(flags.IsUp, "192.168.1.20"),
         interface(flags.IsRunning, "192.168.1.21"),
     ]
     monkeypatch.setattr(QNetworkInterface, "allInterfaces", lambda: devices)
-    assert local_ipv4_addresses() == ["127.0.0.1", "192.0.2.42", "192.168.1.42"]
+    assert local_ipv4_addresses() == ["127.0.0.1", "10.2.0.2", "192.168.1.42"]
 
 
 @pytest.mark.parametrize(
     ("typed", "expected"),
     [
-        (" 192.0.2.42 ", "192.0.2.42"),
+        (" 10.2.0.2 ", "10.2.0.2"),
         ("127.0.0.1", "127.0.0.1"),
         (" LocalHost ", "127.0.0.1"),
         ("0.0.0.0", "0.0.0.0"),
     ],
 )
 def test_bind_choices(typed: str, expected: str) -> None:
-    assert validate_bind_address(typed, ["127.0.0.1", "192.0.2.42"]) == expected
+    assert validate_bind_address(typed, ["127.0.0.1", "10.2.0.2"]) == expected
 
 
 @pytest.mark.parametrize(
@@ -59,8 +59,8 @@ def test_bind_choices(typed: str, expected: str) -> None:
         ("127.0.0.1:5000", "Port field"),
         ("::1", "valid IPv4"),
         ("127.1", "valid IPv4"),
-        ("192.0.2.256", "valid IPv4"),
-        ("192.0.2.042", "valid IPv4"),
+        ("10.2.0.256", "valid IPv4"),
+        ("010.2.0.2", "valid IPv4"),
         ("host.local", "valid IPv4"),
         ("224.0.0.1", "local IPv4"),
         ("255.255.255.255", "local IPv4"),
@@ -69,7 +69,7 @@ def test_bind_choices(typed: str, expected: str) -> None:
 )
 def test_invalid_bind_address(typed: str, reason: str) -> None:
     with pytest.raises(ValueError, match=reason):
-        validate_bind_address(typed, ["127.0.0.1", "192.0.2.42"])
+        validate_bind_address(typed, ["127.0.0.1", "10.2.0.2"])
 
 
 def test_join_accepts_remote_addresses_and_hostnames():
