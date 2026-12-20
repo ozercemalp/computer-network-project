@@ -5,7 +5,15 @@ from __future__ import annotations
 import argparse
 import sys
 
-from tcp_game.auto_player import AutoSettings, HeadlessAutoPeer
+from tcp_game.auto_player import MAX_LENGTH_SETTING, AutoSettings, HeadlessAutoPeer
+from tcp_game.protocol import MIN_LENGTH
+
+
+def _packet_length(value: str) -> int:
+    length = int(value)
+    if not MIN_LENGTH <= length <= MAX_LENGTH_SETTING:
+        raise argparse.ArgumentTypeError(f"expected {MIN_LENGTH} to {MAX_LENGTH_SETTING} bytes")
+    return length
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -48,6 +56,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rule 3 quick-response timeout in seconds (default: 60).",
     )
     parser.add_argument(
+        "--max-packet-length",
+        type=_packet_length,
+        default=AutoSettings.default_chunk_size,
+        metavar="BYTES",
+        help="Maximum machine packet length in Auto mode (set on the server, default: %(default)s bytes).",
+    )
+    parser.add_argument(
         "--allow-impossible",
         action="store_true",
         help="Allow the machine in Auto mode to send deliberate impossible packets.",
@@ -83,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
             settings=AutoSettings(
                 allow_impossible_packets=args.allow_impossible,
                 allow_pretend_loss=args.allow_pretend_loss,
+                default_chunk_size=args.max_packet_length,
             ),
             timeout_seconds=args.timeout,
         )
@@ -100,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
             host=args.host,
             port=args.port,
             timeout_seconds=args.timeout,
+            max_packet_length=args.max_packet_length,
             allow_impossible=args.allow_impossible,
             allow_pretend_loss=args.allow_pretend_loss,
             spawn_auto_peer=not args.no_spawn_peer,
@@ -122,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         host=args.host,
         port=args.port,
         timeout_seconds=args.timeout,
+        max_packet_length=args.max_packet_length,
         allow_impossible=args.allow_impossible,
         allow_pretend_loss=args.allow_pretend_loss,
         spawn_auto_peer=spawn_peer,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import errno
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from PySide6.QtCore import QObject, QSignalBlocker, Qt, QTimer, Signal
@@ -37,14 +37,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tcp_game.auto_player import AutoPlayer, AutoSettings
+from tcp_game.auto_player import (
+    MAX_LENGTH_SETTING,
+    AutoPlayer,
+    AutoSettings,
+    packet_length_from_message,
+)
 from tcp_game.game import GameEngine, TurnOutcome
 from tcp_game.host_addresses import (
     local_ipv4_addresses,
     parse_join_address,
     validate_bind_address,
 )
-from tcp_game.protocol import Packet, Side
+from tcp_game.protocol import MIN_LENGTH, Packet, Side
 from tcp_game.timeline import TimelineWidget
 from tcp_game.transport import (
     Role,
@@ -84,10 +89,24 @@ class SessionConfig:
     spawn_auto_peer: bool = True
     two_player_setup: TwoPlayerSetup | None = None
     share_host: str | None = None
+    max_packet_length: int = AutoSettings.default_chunk_size
 
     @property
     def side(self) -> Side:
         return "A" if self.role == "server" else "B"
+
+
+def _add_max_packet_length(layout: QVBoxLayout, value: int) -> QSpinBox:
+    row = QHBoxLayout()
+    row.addWidget(QLabel("Machine max packet length:"))
+    spin = QSpinBox()
+    spin.setRange(MIN_LENGTH, MAX_LENGTH_SETTING)
+    spin.setSuffix(" bytes")
+    spin.setKeyboardTracking(False)
+    spin.setValue(value)
+    row.addWidget(spin)
+    layout.addLayout(row)
+    return spin
 
 
 class _NetworkBridge(QObject):
@@ -280,6 +299,7 @@ class SetupDialog(QDialog):
         # Auto mode options.
         self.auto_box = QGroupBox("Auto Mode Options (Leave both unchecked for Demo)")
         auto_layout = QVBoxLayout(self.auto_box)
+        self.max_packet_length_spin = _add_max_packet_length(auto_layout, cfg.max_packet_length)
         self.allow_impossible_cb = QCheckBox(
             "Machine may send deliberate impossible packets"
         )
@@ -495,6 +515,7 @@ class SetupDialog(QDialog):
             timeout_seconds=timeout,
             allow_impossible=self.allow_impossible_cb.isChecked(),
             allow_pretend_loss=self.allow_pretend_loss_cb.isChecked(),
+            max_packet_length=self.max_packet_length_spin.value(),
             spawn_auto_peer=spawn_peer,
         )
 
@@ -518,6 +539,7 @@ class MainWindow(QMainWindow):
                 settings=AutoSettings(
                     allow_impossible_packets=config.allow_impossible,
                     allow_pretend_loss=config.allow_pretend_loss,
+                    default_chunk_size=config.max_packet_length,
                 ),
             )
             if config.control == "auto"
@@ -759,6 +781,14 @@ class MainWindow(QMainWindow):
         timeout_row.addWidget(self.timeout_spin)
         controls_layout.addLayout(timeout_row)
 
+        self.auto_controls = QWidget(controls_group)
+        auto_layout = QVBoxLayout(self.auto_controls)
+        auto_layout.setContentsMargins(0, 0, 0, 0)
+        self.max_packet_length_spin = _add_max_packet_length(
+            auto_layout, self.config.max_packet_length
+        )
+        self.max_packet_length_spin.valueChanged.connect(self._on_settings_changed)
+
         self.impossible_cb = QCheckBox("Machine may send impossible packets")
         self.impossible_cb.setChecked(self.config.allow_impossible)
         self.impossible_cb.toggled.connect(self._on_settings_changed)
@@ -767,10 +797,10 @@ class MainWindow(QMainWindow):
         self.pretend_loss_cb.setChecked(self.config.allow_pretend_loss)
         self.pretend_loss_cb.toggled.connect(self._on_settings_changed)
 
-        self.impossible_cb.setVisible(self.config.mode == "auto")
-        self.pretend_loss_cb.setVisible(self.config.mode == "auto")
-        controls_layout.addWidget(self.impossible_cb)
-        controls_layout.addWidget(self.pretend_loss_cb)
+        auto_layout.addWidget(self.impossible_cb)
+        auto_layout.addWidget(self.pretend_loss_cb)
+        self.auto_controls.setVisible(self.config.mode == "auto")
+        controls_layout.addWidget(self.auto_controls)
 
         action_row = QHBoxLayout()
         self.reset_btn = QPushButton("Reset Game")
@@ -910,6 +940,8 @@ class MainWindow(QMainWindow):
             str(port),
             "--timeout",
             str(self.config.timeout_seconds),
+            "--max-packet-length",
+            str(self.max_packet_length_spin.value()),
         ]
         if self.config.allow_impossible:
             cmd.append("--allow-impossible")
@@ -927,12 +959,7 @@ class MainWindow(QMainWindow):
         self._append_log(f"Connected to peer at {peer_host}:{peer_port}.")
 
         if self.config.role == "server" and self.transport is not None:
-            self.transport.send_hello(
-                mode=self.config.mode,
-                timeout_seconds=self.engine.timeout_seconds,
-                allow_impossible=self.impossible_cb.isChecked(),
-                allow_pretend_loss=self.pretend_loss_cb.isChecked(),
-            )
+            self.transport.send_hello(mode=self.config.mode, **self._session_settings())
         self._refresh_ui()
         self._schedule_auto_if_needed()
 
@@ -976,8 +1003,7 @@ class MainWindow(QMainWindow):
             try:
                 if "mode" in msg and msg["mode"] in ("auto", "two_player"):
                     self.config.mode = msg["mode"]
-                    self.impossible_cb.setVisible(self.config.mode == "auto")
-                    self.pretend_loss_cb.setVisible(self.config.mode == "auto")
+                    self.auto_controls.setVisible(self.config.mode == "auto")
                     self._update_timeline_labels()
                 if "timeout_seconds" in msg:
                     t = max(5, min(600, int(msg["timeout_seconds"])))
@@ -987,6 +1013,9 @@ class MainWindow(QMainWindow):
                     self.impossible_cb.setChecked(bool(msg["allow_impossible"]))
                 if "allow_pretend_loss" in msg:
                     self.pretend_loss_cb.setChecked(bool(msg["allow_pretend_loss"]))
+                self.max_packet_length_spin.setValue(
+                    packet_length_from_message(msg, self.max_packet_length_spin.value())
+                )
                 self._apply_local_auto_settings()
             finally:
                 self._syncing_controls = False
@@ -994,7 +1023,8 @@ class MainWindow(QMainWindow):
                 self._append_log(
                     f"[Config] Timeout={self.engine.timeout_seconds}s"
                     + (
-                        f", Machine impossible={self.impossible_cb.isChecked()}, "
+                        f", Machine max length={self.max_packet_length_spin.value()} bytes, "
+                        f"impossible={self.impossible_cb.isChecked()}, "
                         f"pretend_loss={self.pretend_loss_cb.isChecked()}"
                         if self.config.mode == "auto"
                         else ""
@@ -1106,31 +1136,33 @@ class MainWindow(QMainWindow):
             if self._countdown_timer.isActive():
                 self._countdown_timer.start()
 
+    def _session_settings(self) -> dict[str, Any]:
+        return {
+            "timeout_seconds": self.engine.timeout_seconds,
+            "allow_impossible": self.impossible_cb.isChecked(),
+            "allow_pretend_loss": self.pretend_loss_cb.isChecked(),
+            "max_packet_length": (
+                self.max_packet_length_spin.value() if self.config.mode == "auto" else None
+            ),
+        }
+
     def _on_settings_changed(self) -> None:
         if self._syncing_controls:
             return
         self._set_timeout(self.timeout_spin.value())
         self._apply_local_auto_settings()
         if self._connected and self.transport is not None:
-            self.transport.send(
-                make_config_message(
-                    timeout_seconds=self.engine.timeout_seconds,
-                    allow_impossible=self.impossible_cb.isChecked(),
-                    allow_pretend_loss=self.pretend_loss_cb.isChecked(),
-                )
-            )
+            self.transport.send(make_config_message(**self._session_settings()))
         self._refresh_ui()
 
     def _apply_local_auto_settings(self) -> None:
         if self.auto_player is None:
             return
-        prev = self.auto_player.settings
-        self.auto_player.settings = AutoSettings(
+        self.auto_player.settings = replace(
+            self.auto_player.settings,
             allow_impossible_packets=self.impossible_cb.isChecked(),
             allow_pretend_loss=self.pretend_loss_cb.isChecked(),
-            impossible_probability=prev.impossible_probability,
-            pretend_loss_probability=prev.pretend_loss_probability,
-            default_chunk_size=prev.default_chunk_size,
+            default_chunk_size=self.max_packet_length_spin.value(),
         )
 
     def _on_reset_clicked(self) -> None:

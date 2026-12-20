@@ -6,7 +6,7 @@ import queue
 import random
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from tcp_game.game import GameEngine
@@ -21,16 +21,27 @@ from tcp_game.transport import (
 
 ActionKind = Literal["packet", "error", "wait"]
 
+# The live Qt spin box stores a signed 32-bit integer.
+MAX_LENGTH_SETTING = 2**31 - 1
+
+
+def packet_length_from_message(message: dict[str, Any], current: int) -> int:
+    """Keep the current limit when a settings message omits it or has an invalid value."""
+    length = message.get("max_packet_length")
+    if type(length) is int and MIN_LENGTH <= length <= MAX_LENGTH_SETTING:
+        return length
+    return current
+
 
 @dataclass(frozen=True)
 class AutoSettings:
-    """Configurable switches for Auto mode (both OFF during the demo)."""
+    """Machine behavior and maximum payload size for Auto mode."""
 
     allow_impossible_packets: bool = False
     allow_pretend_loss: bool = False
     impossible_probability: float = 0.25
     pretend_loss_probability: float = 0.20
-    default_chunk_size: int = 10
+    default_chunk_size: int = 10  # Maximum bytes per packet, including retransmissions.
 
 
 @dataclass(frozen=True)
@@ -131,9 +142,11 @@ class AutoPlayer:
         if avail_window < MIN_LENGTH:
             return None
 
-        # Choose length: replay original segment size during Go-Back-N when possible.
-        desired_len = me.replay_length() or self.settings.default_chunk_size
-        length = max(MIN_LENGTH, min(desired_len, avail_window))
+        length = max(MIN_LENGTH, min(self.settings.default_chunk_size, avail_window))
+        # The maximum can change between an original send and a retransmission.
+        replay = me.replay_length()
+        if replay is not None:
+            length = min(length, replay)
 
         # Choose ack using strict Go-Back-N in-order acceptance (or pretend loss if enabled).
         ack = self._choose_ack(me)
@@ -274,6 +287,7 @@ class HeadlessAutoPeer:
                             timeout_seconds=self.engine.timeout_seconds,
                             allow_impossible=s.allow_impossible_packets,
                             allow_pretend_loss=s.allow_pretend_loss,
+                            max_packet_length=s.default_chunk_size,
                         )
                         self._maybe_act()
                 elif kind == "message":
@@ -293,16 +307,15 @@ class HeadlessAutoPeer:
             if "timeout_seconds" in msg:
                 self.engine.timeout_seconds = max(1, int(msg["timeout_seconds"]))
             prev = self.auto_player.settings
-            self.auto_player.settings = AutoSettings(
+            self.auto_player.settings = replace(
+                prev,
                 allow_impossible_packets=bool(
                     msg.get("allow_impossible", prev.allow_impossible_packets)
                 ),
                 allow_pretend_loss=bool(
                     msg.get("allow_pretend_loss", prev.allow_pretend_loss)
                 ),
-                impossible_probability=prev.impossible_probability,
-                pretend_loss_probability=prev.pretend_loss_probability,
-                default_chunk_size=prev.default_chunk_size,
+                default_chunk_size=packet_length_from_message(msg, prev.default_chunk_size),
             )
             self._maybe_act()
             return True

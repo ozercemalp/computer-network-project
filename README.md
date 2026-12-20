@@ -163,6 +163,7 @@ python -m tcp_game --mode two_player --role client --host 127.0.0.1 --port 5000
 
 - **4 Packet Fields (`seq`, `ack`, `rwnd`, `length`):** Accept any signed integer (including `0` and negative values such as `rwnd = -100` to test impossible packets). Press `Enter` to move across fields and submit from `length`.
 - **Response Timeout (Rule 3):** Defaults to `60 s` and can be adjusted live (e.g., lowered to `10 s` to demonstrate the `rwnd = 0` timeout penalty quickly). Both windows stay synchronized automatically.
+- **Machine max packet length** defaults to 10 bytes. Set it in Player A’s Auto setup or pass `--max-packet-length 25` on the server for a 25-byte maximum. Once connected, enter the assigned value under **Game Controls & Settings** and press Enter. The machine stays within the free window, and the setting survives **Reset Game**.
 - **Auto Mode Switches:** Can be toggled live from the right panel and sync immediately to the machine peer.
 - **Export PNG / Save Log / Reset Game:** Export the full timeline diagram (including headers, cancelled packet markings, scenario banners, and score footer) as a PNG for the report, save the text log, or reset cleanly to `seq=0, ack=0, rwnd=100` (`0 – 0`) between demo cases.
 

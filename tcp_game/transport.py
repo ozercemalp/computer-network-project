@@ -72,14 +72,12 @@ def make_hello_message(
     timeout_seconds: int,
     allow_impossible: bool = False,
     allow_pretend_loss: bool = False,
+    max_packet_length: int | None = None,
 ) -> dict[str, Any]:
-    return {
-        "type": "hello",
-        "mode": mode,
-        "timeout_seconds": int(timeout_seconds),
-        "allow_impossible": bool(allow_impossible),
-        "allow_pretend_loss": bool(allow_pretend_loss),
-    }
+    settings = make_config_message(
+        timeout_seconds, allow_impossible, allow_pretend_loss, max_packet_length
+    )
+    return {**settings, "type": "hello", "mode": mode}
 
 
 def make_packet_message(sender: Side, packet: Packet) -> dict[str, Any]:
@@ -108,13 +106,17 @@ def make_config_message(
     timeout_seconds: int,
     allow_impossible: bool,
     allow_pretend_loss: bool,
+    max_packet_length: int | None = None,
 ) -> dict[str, Any]:
-    return {
+    message = {
         "type": "config",
         "timeout_seconds": int(timeout_seconds),
         "allow_impossible": bool(allow_impossible),
         "allow_pretend_loss": bool(allow_pretend_loss),
     }
+    if max_packet_length is not None:
+        message["max_packet_length"] = int(max_packet_length)
+    return message
 
 
 def make_reset_message() -> dict[str, Any]:

@@ -20,7 +20,7 @@ def _wait_for(win, condition, timeout=4):
 
 
 @contextmanager
-def _auto_game(host="127.0.0.1"):
+def _auto_game(host="127.0.0.1", *, max_packet_length=None):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
@@ -32,6 +32,8 @@ def _auto_game(host="127.0.0.1"):
     setup.auto_radio.click()
     setup.server_radio.click()
     setup.host_edit.setText(host)
+    if max_packet_length is not None:
+        setup.max_packet_length_spin.setValue(max_packet_length)
     setup.start_btn.click()
     assert setup.result() == setup.DialogCode.Accepted
     config = setup.build_config()
@@ -79,6 +81,25 @@ def _check_machine_catch(win, packet):
     assert "Scenario 1" in result.note
     assert win.score_label.text() == "Player A: 0   |   Player B: 1"
     assert win.send_packet_btn.isEnabled()
+
+
+def test_auto_max_packet_length_in_setup_and_live():
+    with _auto_game(max_packet_length=40) as win:
+        limit = win.max_packet_length_spin
+        assert limit.isVisible() and limit.minimum() == 1 and limit.value() == 40
+        # A keeps ACK 0, leaving only 20 bytes free for B's third reply.
+        _exchange(win, Packet(0, 0, 100, 10), Packet(0, 10, 100, 40))
+        _exchange(win, Packet(10, 0, 100, 10), Packet(40, 20, 100, 40))
+        _exchange(win, Packet(20, 0, 100, 10), Packet(80, 30, 100, 20))
+
+        # A lower limit also caps retransmissions. Raising it cannot merge segments.
+        limit.setValue(7)
+        _exchange(win, Packet(30, 0, 100, 10), Packet(0, 40, 100, 7))
+        limit.setValue(125)
+        _exchange(win, Packet(40, 7, 100, 10), Packet(7, 50, 100, 33))
+
+        win.reset_btn.click()
+        _exchange(win, Packet(0, 0, 200, 10), Packet(0, 10, 100, 125))
 
 
 def test_auto_duplicate_acks_and_go_back_n():
